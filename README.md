@@ -37,7 +37,8 @@
    ```
    不想写 YAML 也可以：在会话里直接说“登记我的本地能力：Strata 1234、ComfyUI 8188、LoRA 训练目录 …”，AI 会调用 `lrc_declare_capabilities`。
 
-4. **重启 dsh 并验证**：重启后插件会先探测并登记能力；日志应出现 `状态面板已启动：http://127.0.0.1:8790/`，默认浏览器自动打开状态面板；在新会话里让 AI 调一次 `lrc_status` 核对登记结果。
+4. **重启 dsh 并验证**：重启后插件会先探测并登记能力；在新会话里让 AI 调一次 `lrc_status` 核对登记结果。
+   状态面板默认**按需启动**（`dashboard.enabled: 'auto'`）：空闲重启 dsh **不会**起服务也不会弹浏览器；开始一个任务（`lrc_plan_workflow` / `lrc_acquire` / `lrc_delegate`）或有活动任务时，才会自动启动 `http://127.0.0.1:8790/` 并打开一次浏览器。想随时看，在会话里说「打开状态面板」（AI 调 `lrc_open_dashboard`）或直接访问 8790；想常开：profile 配 `dashboard: { enabled: true }`。
 
 5. **开始使用**——直接用自然语言提需求即可，例如：
    - “用本地模型想一个主题，再用 ComfyUI 出一张图”
@@ -48,7 +49,7 @@
 6. **（可选）自测**：零依赖，不占 GPU、不碰真实引擎：
    ```bat
    node test\selfcheck.mjs    :: 25/25
-   node test\selftest.mjs     :: 79/79
+   node test\selftest.mjs     :: 83/83
    node test\e2e-dsh.mjs      :: 7/7（真实 dsh + 独立 DSH_HOME 沙箱 + mock LLM）
    ```
 
@@ -63,12 +64,12 @@
 | --- | --- |
 | 会话初始化接收用户声明的本地能力 | 插件配置 `declaredCapabilities`（会话启动即登记）+ 工具 `lrc_declare_capabilities`（会话中声明） |
 | 自动探测应用位置并登记 | 路径存在性 / 入口文件 / TCP 端口 / HTTP 健康检查 → 写入插件登记表 `registry.json` |
-| 会话侧 AI 主动调用、切换、协调 | 10 个 `lrc_*` 工具 + 系统提示节 + 新会话能力摘要注入；GPU 互斥组租约 |
+| 会话侧 AI 主动调用、切换、协调 | 11 个 `lrc_*` 工具 + 系统提示节 + 新会话能力摘要注入；GPU 互斥组租约 |
 | 让出资源时挂起会话、保留上下文与进度 | `lrc_acquire` 冲突 → `suspended` + 检查点 + 等待队列；显式 `lrc_suspend_session` |
 | 冲突任务完成后恢复并继续 | `lrc_release` 把租约授予等待者并通过 `agent.steer()` 注入恢复消息唤醒；`lrc_resume_session` 可手动兜底 |
 | 动态编排 + 动态调整可执行工作流（**不做固定模板**） | `lrc_plan_workflow { goal, steps }`：会话侧 AI 按用户需求与已登记能力提交步骤（`phase: smoke` 最小量 + `main` 正式）；`lrc_update_workflow` 标记后重算下一步/阻塞/闸门 |
 | 对暂不可行的部分标明边界 | 未声明能力 / 已声明但未探测到应用 / 步骤失败 / 依赖阻塞 → `boundaries` 与每步 `boundary` |
-| **1.3.0 / 1.4.0**：任务断了看不出来、看不出进度（会话静默，只能翻日志） | 插件内置**状态面板**：启动即起 `http://127.0.0.1:8790/` 只读仪表盘并自动打开浏览器；1.4.0 重做界面——顶部一句话+当前步骤进度条（训练步数/速度/ETA/loss，解析 `logs/` 最新日志）、步骤卡片（冒烟→缓存→训练）、实时日志、资源条；`dashboard.enabled=false` / `autoOpen=false` 可关闭 |
+| **1.3.0 / 1.4.0 / 1.5.0**：任务断了看不出来、看不出进度（会话静默，只能翻日志）；1.5.0：空闲重启 dsh 也会自动起面板弹浏览器 | 插件内置**状态面板** `http://127.0.0.1:8790/` 只读仪表盘（顶部一句话+进度条、步骤卡片、实时日志、资源条）；**1.5.0 默认按需启动**（`dashboard.enabled: 'auto'`）：空闲重启不启动不弹窗，有活动任务才启动；随时可用 `lrc_open_dashboard` 按需打开；`enabled: true` 常开 / `false` 禁用 |
 | **1.2.1**：在会话里手工实跑 stop 脚本验证 → 会话当场 `ECONNREFUSED` 断线 | 新增 `lrc_validate_commands`（静态校验程序/脚本是否存在，**不执行**）与 `lrc_delegate { dryRun: true }`（预演将停能力/将执行命令，不建任务不改租约）；policy 7.1 禁止在会话里手工实跑 stop/start |
 | **1.2.1**：selftest 偶发 61/62、委托结束时 restarts/唤醒尚未写入 | `statusText()` 等待队列行不再被漂移提示的 else 吞掉；委托 job 的终态改到「重启 + 唤醒」全部完成后才写 |
 | **1.2.0**：停掉本会话依赖的模型会让会话断线 | `lrc_delegate { workflowId }`：本轮结束后插件后台完成「停让位（stopCommand）→ 授租约 → 跑步骤 runCommand → 释放 → 重启（startCommand）→ 唤醒会话」；等宿主 `turn/end` 后才停，不打断当时的模型请求 |
@@ -105,7 +106,7 @@ dsh plugin --profile desktop add .
 ```
 
 - **更新**：`git pull` → 重启 dsh（link 安装，重启加载新代码）→ `curl http://127.0.0.1:8790/api/ping` 核对 `version`。
-- **发版流程**：改版本号与 CHANGELOG → `node test/selfcheck.mjs` 25/25、`node test/selftest.mjs` 79/79、`node test/e2e-dsh.mjs` 7/7 → `git add -A && git commit && git tag vX.Y.Z` → `git push --follow-tags`。
+- **发版流程**：改版本号与 CHANGELOG → `node test/selfcheck.mjs` 25/25、`node test/selftest.mjs` 83/83、`node test/e2e-dsh.mjs` 7/7 → `git add -A && git commit && git tag vX.Y.Z` → `git push --follow-tags`。
 - 版本以 git tag 标记（`git tag -l`）；`test-home/`、`node_modules/` 已在 `.gitignore`（其中含指向本机 `~/.dsh` 的目录联接，切勿入库）。
 
 ### 方式 B：不安装，临时用 `--patch`
@@ -147,7 +148,7 @@ dsh --profile headless --patch C:\path\to\dsh-local-resource-console\cordis.patc
 | `resumePrompt` | 见上 | 自动唤醒时注入消息的前缀 |
 | `delegate` | `{}` | 委托执行参数：`{ fallbackMs: 3000, stopWaitSec: 20, stopTimeoutSec: 120, startTimeoutSec: 180, readyTimeoutSec: 180, runTimeoutSec: 28800 }`（1.3.1 默认由 4h 提到 8h；长训练请显式确认够大，`0` = 不超时） |
 | `dataDir` | `$DSH_HOME/data/dsh-local-resource-console` | 登记表、状态、工作流、检查点保存目录 |
-| `dashboard` | `{ enabled: true, autoOpen: true, port: 8790, reuseExisting: false }` | 1.3.0 状态面板：`enabled=false` 关闭；`autoOpen=false` 只起服务不弹浏览器；`port` 首选端口（被占用自动 +1）；`reuseExisting=true` 复用已有本插件面板 |
+| `dashboard` | `{ enabled: 'auto', autoOpen: true, port: 8790, reuseExisting: false }` | 状态面板：`enabled: 'auto'`（1.5.0 默认：仅当有活动任务/未完成工作流时启动并打开浏览器，空闲重启不动）；`true` 总是启动；`false` 禁用（`lrc_open_dashboard` 也会被拒绝）；`autoOpen=false` 启动时不弹浏览器；`port` 首选端口（被占用自动 +1） |
 
 能力声明/`declaredCapabilities` 中可用字段：`id`、`appPath`、`port`、`requiredFreeRamMb`、`requiredFreeVramMb`（覆盖内置预检阈值，设 `0` 关闭该项）、`stopCommand` / `startCommand`（delegate 停让位 / 恢复用）、`runCommand` / `runCwd` / `runEnv` / `runTimeoutSec`（该能力步骤的执行命令）、`smokeCommand` / `smokeEnv`（最小量测试命令）。命令写成字符串数组或空格分隔字符串，**不经 shell**；`bash` 自动解析到 Git Bash。
 内置默认：`lora_training` 26000/8000、`local_llm`/`strata` 6000/5000、`comfyui` 4000/5000；内存按 `os.freemem()` 只算物理内存。
@@ -165,12 +166,13 @@ dsh --profile headless --patch C:\path\to\dsh-local-resource-console\cordis.patc
 
 ---
 
-## 会话侧工具（10 个）
+## 会话侧工具（11 个）
 
 | 工具 | 作用 | 关键参数 | 主要返回 |
 | --- | --- | --- | --- |
 | `lrc_declare_capabilities` | 用户主动声明能力 → 探测 → 登记 | `capabilities: [...]` | 每项 ✓/✗、位置、端口、证据 |
 | `lrc_status` | 能力登记 / 租约 / 等待队列 / 挂起会话 / 工作流（含闸门）/ 委托任务 job | – | 文本快照 |
+| `lrc_open_dashboard` | 按需启动/获取状态面板地址并打开默认浏览器（1.5.0） | `open?: boolean` | `{ ok, url, port, reused, opened }` |
 | `lrc_plan_workflow` | 提交/校验**动态编排**的工作流（`steps` 由会话侧 AI 给出；不传才退化为规则式），返回可行性、边界、闸门与下一步 | `goal`、`steps?`、`skipSmoke?` | `workflowId`、`nextStepId`、`gate`、`boundaries` |
 | `lrc_acquire` | 申请独占能力（GPU 互斥组）；受最小量测试闸门约束 | `capability`、`workflowId`、`stepId`、`waitMs?` | `granted` / `suspended` / `blocked_by_running` / `insufficient_resources` / `smoke_required` / `unavailable` |
 | `lrc_validate_commands` | **静态**校验已声明能力的 stop/start/run/smoke 命令（程序能否解析、脚本文件是否存在）；不执行任何命令 | `capabilities?` | `capabilities[].checks/ok/issues` |
@@ -278,9 +280,9 @@ lrc_plan_workflow {
 3. 唤醒消息带 jobId / 退出码 / 日志路径（`<dataDir>/jobs/<jobId>.run.log`）/ stops / restarts，并提示：smoke 步骤核对后 `lrc_update_workflow done` 解锁 main，main 完成后 `lrc_update_workflow` + `lrc_release`。
 4. 边界：只执行声明里的 `runCommand`/`stopCommand`/`startCommand`（**不执行模型随口给的 shell**）；未配 `runCommand` → `no_run_command`；阻塞能力未配 `stopCommand` → `needs_stop_command`；无 `startCommand` 时不会自动恢复引擎（唤醒会失败并记录 `wakeOk=false`）；超时由各 `...TimeoutSec` 控制。
 
-### 7. 状态面板（dashboard；1.3.0 引入，1.4.0 重做界面）——「任务断没断、进行到哪」一眼可见
+### 7. 状态面板（dashboard；1.3.0 引入，1.4.0 重做界面，1.5.0 改按需启动）——「任务断没断、进行到哪」一眼可见
 
-插件启动时自动在 `http://127.0.0.1:8790/` 起只读仪表盘（端口被占用自动 +1）并用系统默认浏览器打开；页面每 1.5s 自动刷新。按「先结论、再进度、后细节」排布：
+只读仪表盘在 `http://127.0.0.1:8790/`（被占用自动 +1），页面每 1.5s 自动刷新。**1.5.0 起默认按需启动（`enabled: 'auto'`）**：dsh 启动时若没有活动任务（无运行中/排队 job、无租约、无未完成工作流、无等待/挂起会话），**既不启动服务也不弹浏览器**；一旦出现活动任务（`lrc_plan_workflow` / `lrc_acquire` / `lrc_delegate` 等状态变化）才启动面板并打开一次浏览器；会话里也可随时说「打开状态面板」让 AI 调 `lrc_open_dashboard`。按「先结论、再进度、后细节」排布：
 
 1. **顶部结论横幅**（颜色随状态）：左上角状态点 + 一句话说清现在在做什么，例如「**第 3/3 步「s3 LoRA 网络训练」：进度 164/1000 步（16.4%），约 7.9 秒/步，预计 16:58 完成**」；下方是当前步骤进度条、`loss`、日志更新时间；再下面是「进度正常 / 留意」类提示。
 2. **任务进度（步骤卡片）**：横向卡片（① 冒烟测试 已完成 → ② 文本编码缓存 已完成 → ③ 正式训练 进行中），每张卡有状态色、序号、能力与阶段、可折叠「详情」（原 note）；底部显示「最小量测试闸门：已通过（1/1）」。
@@ -291,7 +293,7 @@ lrc_plan_workflow {
 
 **训练进度怎么来的（通用活动探测，只读）**：对运行中的委托任务，读取工作目录 `job.cwd` 下 `logs/` 的最新 `*.log` 尾部，解析 tqdm 进度行（`56/1000 [07:39<2:11:23, 8.35s/it, avr_loss=6.49]` → 当前/总步数、速度、ETA、loss），并从 `logs/progress.txt` 取当前阶段；同时记录日志多久前更新（>3 分钟会在提示里标「留意」）。目录不存在或格式不匹配时回退到 run.log 尾部，不影响其他能力。
 
-- 配置：`dashboard.enabled: false` 关闭面板；`dashboard.autoOpen: false` 只起服务不弹浏览器；`dashboard.port` 改首选端口；`dashboard.reuseExisting: true` 时若端口已是本插件面板则复用（多 dsh 进程默认不复用，各用自己端口以显示本进程真实状态）。
+- 配置：`dashboard.enabled: 'auto'`（默认，按需）| `true`（常开）| `false`（禁用，`lrc_open_dashboard` 也返回「已禁用」）；`dashboard.autoOpen: false` 启动时不弹浏览器（只起服务）；`dashboard.port` 改首选端口；`dashboard.reuseExisting: true` 时若端口已是本插件面板则复用（多 dsh 进程默认不复用）。面板启动后到 dsh 退出前一直保留（不因任务结束自动关）。
 - 预览（不改源数据）：`node test/dashboard-preview.mjs 8795` 把真实 `state.json/registry.json/jobs/` 复制到临时目录起面板，适合任务进行中随时看。
 - 进程退出后面板 URL 即不可用（由插件进程提供）；想长期回看历史读 `state.json`。CI/端到端用 `LRC_NO_DASHBOARD=1` 或 `dashboard: { enabled: false }`。
 
@@ -317,7 +319,7 @@ lrc_plan_workflow {
 ```bat
 cd C:\path\to\dsh-local-resource-console
 node test/selfcheck.mjs     :: 结构自检（文件、manifest、导出）
-node test/selftest.mjs      :: mock 宿主全流程单测（79 项：声明/探测/登记、工作流与边界、互斥、挂起/唤醒、动态调整；1.1.0 运行态审计、资源预检、释放复检、失败分类、status 漂移；1.2.0 delegate 闭环、动态编排、smoke 闸门；1.2.1 delegate dryRun 预演、命令静态校验、残留 running 步骤提示、status 等待队列行修复；1.3.0 状态面板；1.3.1 liveTail/实时端口；1.4.0 训练进度解析；1.4.1 仅 startup 注入/旧会话不打扰、离线 prober 隔离）
+node test/selftest.mjs      :: mock 宿主全流程单测（83 项：声明/探测/登记、工作流与边界、互斥、挂起/唤醒、动态调整；1.1.0 运行态审计、资源预检、释放复检、失败分类、status 漂移；1.2.0 delegate 闭环、动态编排、smoke 闸门；1.2.1 delegate dryRun 预演、命令静态校验、残留 running 步骤提示、status 等待队列行修复；1.3.0 状态面板；1.3.1 liveTail/实时端口；1.4.0 训练进度解析；1.4.1 仅 startup 注入/旧会话不打扰、离线 prober 隔离；1.5.0 面板按需启动（isActive、auto 空闲不启动、lrc_open_dashboard、活动时自动启动））
 node test/e2e-dsh.mjs       :: 真实 dsh + 独立 DSH_HOME 沙箱 + mock LLM（不占 GPU、不碰 ~/.dsh）
 node test/mock-llm.mjs 8791 :: 只起 mock LLM 供手工调试
 ```
@@ -328,7 +330,7 @@ node test/mock-llm.mjs 8791 :: 只起 mock LLM 供手工调试
 3. 以 `DSH_HOME=test-home` 运行 `dsh --profile headless --patch test/e2e-mock.patch.yml "请查询本地资源调度台状态并汇报"`；
 4. 断言：会话 exit 0、输出 `MOCK_FINAL: 已调用 lrc_status 并收到结果`、日志无加载/重复注册告警、`test-home/data/.../registry.json` 已由初始化探测写入 `local_llm` 与 `comfyui` 的应用位置。
 
-> 实测结果（1.4.1，2026-12-28）：selfcheck **25/25**；selftest **79/79**；e2e-dsh **7/7**（恢复到 `D:/model/Strata-0.2.23` + 端口 1234 健康检查；`comfyui` 找到 `D:/Program Files (x86)/comfyui/main.py`）。
+> 实测结果（1.5.0，2026-12-28）：selfcheck **25/25**；selftest **83/83**；e2e-dsh **7/7**（恢复到 `D:/model/Strata-0.2.23` + 端口 1234 健康检查；`comfyui` 找到 `D:/Program Files (x86)/comfyui/main.py`）。
 
 ## 边界与已知限制（如实）
 
@@ -340,7 +342,7 @@ node test/mock-llm.mjs 8791 :: 只起 mock LLM 供手工调试
 6. **dsh 版本**：在 0.1.5-rc.1 上实测；`inject = ['tools','agents','systemPrompt']` 是必需的（Cordis 未注入访问 `ctx.systemPrompt` 会直接报错）。若宿主升级后 API 变更，先看 `--dump-config` 与启动日志。
 7. **不计费/不联网**：所有探测都面向 `127.0.0.1` 与本地路径。
 8. **委托执行（1.2.0/1.2.1）的边界**：job 的终态（`succeeded`/`failed`）在重启与唤醒都完成后才写入，`succeeded` 时 `restarts`/`wakeOk` 已就绪；命令校验只做静态解析（程序在 PATH/路径中、脚本文件存在），不校验脚本内容与权限；只执行能力/步骤声明里的命令（`stopCommand`/`startCommand`/`runCommand`/`smokeCommand`），agent 无法让插件执行任意 shell；`runCommand` 运行在插件的 dsh 进程下（`windowsHide`、无 shell、日志落 `jobs/`），超时由 `runTimeoutSec` 控制；`stopCommand`/`startCommand` 需按本机实际填（例如 Strata 的 `serve.server` 停/启命令），插件不内置任何引擎启停脚本。`lrc_delegate` 在 `turn/end` 后才开始停模型；若宿主不产生 `turn/end`，会在 `delegate.fallbackMs`（默认 3s）后开始，可能撞上仍在生成的模型回复——因此调用后应立即结束本轮。
-9. **状态面板（1.3.0）的边界**：只读（不改调度状态、不启停进程）；页面依赖本 dsh 进程存活，进程退出后 URL 失效；GPU 采样是可选的 `nvidia-smi` 调用（无 NVIDIA 卡/驱动时该项留空）；判定为规则式（依据 job/lease/workflow 状态与 10 分钟阈值），只用于提示「断没断」，最终处置仍由会话里的 lrc_* 工具完成；默认每次插件加载弹一次浏览器（`autoOpen:false` 可关）。
+9. **状态面板的边界**：只读（不改调度状态、不启停进程）；页面依赖本 dsh 进程存活，进程退出后 URL 失效；GPU 采样是可选的 `nvidia-smi` 调用（无 NVIDIA 卡/驱动时该项留空）；判定为规则式（依据 job/lease/workflow 状态与 10 分钟阈值），只用于提示「断没断」，最终处置仍由会话里的 lrc_* 工具完成；1.5.0 起默认按需启动（空闲重启不启动不弹窗；`enabled: true` 常开；`autoOpen: false` 启动时不弹浏览器）。
 
 ## 目录结构
 
@@ -353,14 +355,14 @@ dsh-local-resource-console/
     engine.js           ResourceConsole：声明/探测/登记、租约与等待队列、挂起/恢复、状态文本、运行态审计与资源预检
     registry.js         能力内置定义（含 requiredFreeRamMb / requiredFreeVramMb / supervisorHint）、别名归一、探测、登记合并
     workflow.js         目标 → 能力依赖 → 步骤/可行性/边界；更新与重排；失败归类 classifyFailure
-    tools.js            10 个 lrc_* 工具定义（原始 JSON Schema，零依赖）
+    tools.js            11 个 lrc_* 工具定义（原始 JSON Schema，零依赖）
     dashboard.js        1.3.0 状态面板：本地 HTTP 仪表盘（/、/api/overview、/api/ping）、概览判定、自动打开浏览器
     store.js            JSON 原子读写与 dataDir 解析
   docs/
     AI_INSTALL_AUTOMATION.md  给另一个 AI 的「沙盒验证 → 安装 → 核对」任务正文
   test/
     selfcheck.mjs       结构自检
-    selftest.mjs        mock 宿主全流程自测（79 项）
+    selftest.mjs        mock 宿主全流程自测（83 项）
     dashboard-preview.mjs  用真实 state 副本起预览面板（不修改源数据）
     e2e-dsh.mjs         真实 dsh + 独立 DSH_HOME + mock LLM 端到端
     mock-llm.mjs        OpenAI 兼容 mock LLM（可独立运行）

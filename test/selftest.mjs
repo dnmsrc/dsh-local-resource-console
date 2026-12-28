@@ -70,8 +70,8 @@ try {
   await tick(60)
 
   // ---------- 1. 注册与初始化 ----------
-  check('注册 10 个 lrc 工具', tools.size === 10, [...tools.keys()].join(','))
-  const requiredTools = ['lrc_declare_capabilities', 'lrc_status', 'lrc_plan_workflow', 'lrc_acquire', 'lrc_validate_commands', 'lrc_delegate', 'lrc_release', 'lrc_update_workflow', 'lrc_suspend_session', 'lrc_resume_session']
+  check('注册 11 个 lrc 工具', tools.size === 11, [...tools.keys()].join(','))
+  const requiredTools = ['lrc_declare_capabilities', 'lrc_status', 'lrc_open_dashboard', 'lrc_plan_workflow', 'lrc_acquire', 'lrc_validate_commands', 'lrc_delegate', 'lrc_release', 'lrc_update_workflow', 'lrc_suspend_session', 'lrc_resume_session']
   check('工具名齐全', requiredTools.every((n) => tools.has(n)), requiredTools.filter((n) => !tools.has(n)).join(','))
   check('注册了系统提示节', sections.length === 1 && sections[0].name === 'local-resource-console:policy', sections[0]?.name ?? 'none')
   check('注册了 agent/created 钩子', (handlers.get('agent/created')?.length ?? 0) === 1)
@@ -435,6 +435,33 @@ try {
       `${ovAct.progress?.current}/${ovAct.progress?.total} | ${String(ovAct.headline).slice(0, 70)}`)
   }
   await dash6?.close?.()
+
+  // ---------- 16. 1.5.0：面板默认 on-demand（空闲不启动；有活动才启动；lrc_open_dashboard 按需打开） ----------
+  const dir7 = mkdtempSync(join(tmpdir(), 'lrc-selftest7-'))
+  const rig7 = makeCtx()
+  apply(rig7.ctx, { dataDir: dir7, declaredCapabilities: [], autoProbe: false, probeTimeoutMs: 50, dashboard: { port: 0, autoOpen: false } })
+  check('isActive：空状态 → false', rig7.ctx.__lrc.isActive() === false, String(rig7.ctx.__lrc.isActive()))
+  const d7auto = await rig7.ctx.__lrc.dashboardReady
+  check('默认 auto 模式：空闲启动 dsh 时面板不自动启动', d7auto === null && rig7.ctx.__lrc.dashboard === null, String(d7auto))
+  const open7 = await rig7.tools.get('lrc_open_dashboard').execute({ open: false }, { agent: { id: 'sess-7' } })
+  check('lrc_open_dashboard 按需启动并返回 URL', open7.data.ok === true && String(open7.data.url ?? '').startsWith('http://127.0.0.1:') && Boolean(rig7.ctx.__lrc.dashboard?.url), open7.data.url ?? open7.text.slice(0, 60))
+  await rig7.ctx.__lrc.dashboard?.close?.()
+  rmSync(dir7, { recursive: true, force: true })
+
+  // 有活动任务（state.json 里有 running job）时 auto 模式自动启动
+  const dir8 = mkdtempSync(join(tmpdir(), 'lrc-selftest8-'))
+  writeFileSync(join(dir8, 'state.json'), JSON.stringify({
+    leases: {}, waiters: [], sessions: {},
+    workflows: { 'wf-x': { id: 'wf-x', goal: '测试', status: 'ready', updatedAt: new Date().toISOString(), steps: [{ id: 's1', title: '步骤一', capability: 'lora_training', status: 'pending' }] } },
+    jobs: { 'job-x': { id: 'job-x', status: 'running', stage: 'running', stepId: 's1', capability: 'lora_training', createdAt: new Date().toISOString() } },
+  }), 'utf8')
+  const rig8 = makeCtx()
+  apply(rig8.ctx, { dataDir: dir8, declaredCapabilities: [], autoProbe: false, probeTimeoutMs: 50, dashboard: { port: 0, autoOpen: false } })
+  const d8 = await rig8.ctx.__lrc.dashboardReady
+  check('auto 模式：已有活动任务时启动面板', Boolean(d8?.url) && rig8.ctx.__lrc.isActive() === true, d8?.url ?? 'null')
+  await d8?.close?.()
+  rmSync(dir8, { recursive: true, force: true })
+
   process.env.LRC_NO_DASHBOARD = '1'
   rmSync(dir6, { recursive: true, force: true })
 } finally {

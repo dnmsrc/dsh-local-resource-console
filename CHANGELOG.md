@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.5.0 - 2026-12-28
+
+反馈：重启 dsh 时状态面板也自动启动（并弹浏览器），不希望空闲重启也这样。根因是 1.3.0 起按用户“使用时自动弹出页面”的需求把默认设为 `dashboard.enabled: true` + `autoOpen: true`，于是每次 dsh 启动都起 8790 并打开浏览器。
+
+### 改动
+
+- **面板默认改为按需启动**：`dashboard.enabled` 三态——`'auto'`（**新默认**）：仅有“活动任务”时启动（运行/排队中的委托 job、被持有的租约、未完成工作流、等待队列或挂起会话；引擎新增 `ResourceConsole.isActive()`，并在 `_saveState()` 末尾触发 `onStateChange` 钩子懒启动）；`true` 总是启动（旧行为）；`false` 禁用。
+- 空闲重启 dsh：**不启动服务、不弹浏览器**；一旦开始任务（`lrc_plan_workflow` / `lrc_acquire` / `lrc_delegate` 等状态变化）才启动面板并按 `dashboard.autoOpen`（默认 true）弹一次浏览器；面板启动后保留到 dsh 退出。
+- 新工具 `lrc_open_dashboard`（第 11 个）：按需启动/获取面板 URL 并打开默认浏览器（`open:false` 只返回地址）；用户说“打开状态面板 / 看板 / 看进度”时调用；`dashboard.enabled: false` 时明确返回已禁用。
+- `dashboard.autoOpen` 语义收窄为“面板启动时是否打开浏览器”（默认 true）；`reuseExisting` 等不变。
+
+### 验证
+
+- `selftest` **83/83**（新增 4 项：`isActive` 空状态 false、auto 空闲不启动、`lrc_open_dashboard` 按需启动、已有活动任务时 auto 自动启动）、`selfcheck 25/25`、`e2e-dsh 7/7`。
+
 ## 1.4.1 - 2026-12-28
 
 用户反馈：dsh 重启后**每打开一个历史会话**都多了一条「【本地资源调度台已就绪】…」用户消息（12 月 25 日的无关旧会话里也出现）。排查：`agent/created` 事件不只用于新会话——payload 带 `source: SessionStartSource = 'startup' | 'resume' | 'clear' | 'compact'`，dsh 重启后恢复/打开旧会话是 `resume`、上下文压缩是 `compact`；插件旧代码只看 `agent` 不看 `source`，于是给每个被恢复的旧会话都 `agent.inject()` 了一条 user 消息（还会写进会话历史）。
