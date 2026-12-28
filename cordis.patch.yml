@@ -55,15 +55,18 @@
         #   busyPollMs: 1000        # Agent 仍 running 时的复查间隔
         #   maxBusyWaitSec: 180     # 最多等待空闲秒数，超时强制放行
         # 探测超时（毫秒）
-        # 1.3.0 状态面板：插件启动时在 127.0.0.1:8790 起只读仪表盘并自动打开默认浏览器，
-        # 一眼看清任务「运行中 / 等待中 / 疑似中断 / 已失败 / 已阻塞 / 已完成 / 空闲」，
-        # 附工作流步骤、委托 job 阶段与日志末尾、租约、能力健康、RAM/GPU。
-        # dashboard:
-        #   enabled: auto         # 默认：重启 dsh 不启动面板；仅本进程开始任务（状态变化且活跃）才懒启动；true=总是；false=禁用
-        #   autoOpen: true        # 面板启动时是否打开一次浏览器；false=只起服务
-        #   port: 8790            # 首选端口；被占用自动 +1（最多试 8 个）
-        #   reuseExisting: false  # true = 该端口已是本插件面板则复用（多 dsh 进程时慎用）
-        #   activeWindowMin: 30   # 1.6.1：未完成工作流多少分钟内算“活跃”（避免陈旧/失败遗留触发面板）；0=不按时间过滤
+        # 状态面板（本地资源自动调度控制台）：127.0.0.1:8790 只读仪表盘。
+        # 1.6.2：以下为显式默认配置——
+        #   · 重启 dsh 时不启动、不弹窗；
+        #   · 在会话里开始编排/调度任务（lrc_plan_workflow / lrc_acquire / lrc_delegate / lrc_update_workflow 等状态变化）
+        #     且任务处于活跃状态时，自动启动面板并用默认浏览器弹出「本地资源自动调度控制台」一次；
+        #   · 即使之前用 lrc_open_dashboard{open:false} 静默启动过，任务真正开始时仍会补弹一次。
+        dashboard:
+          enabled: auto         # auto=启动不弹、任务开始才弹；true=启动即常开；false=禁用
+          autoOpen: true        # true=任务开始时主动打开浏览器；false=只起服务不弹窗
+          port: 8790            # 首选端口；被占用自动 +1（最多试 8 个）
+          reuseExisting: false  # true = 该端口已是本插件面板则复用（多 dsh 进程时慎用）
+          activeWindowMin: 30   # 未完成工作流多少分钟内算“活跃”（陈旧/失败遗留不触发）；0=不按时间过滤
         probeTimeoutMs: 1200
         # 自动唤醒后注入给会话的消息前缀（可改成本项目约定语气）
         resumePrompt: '【本地资源调度台】资源已释放，请从上次挂起的进度继续执行。'

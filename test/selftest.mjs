@@ -552,6 +552,52 @@ try {
   check('委托失败自动把步骤标 failed（不残留 running）并写明退出码', wf9b.steps?.[0]?.status === 'failed' && /退出码 3/.test(wf9b.steps?.[0]?.note ?? ''), `${wf9b.steps?.[0]?.status} | ${wf9b.steps?.[0]?.note ?? ''}`)
   rmSync(dir9, { recursive: true, force: true })
 
+  // ---------- 18. 1.6.2：状态面板在“开始编排/调度任务”时主动弹浏览器（含静默启动后补弹、不重复） ----------
+  delete process.env.LRC_NO_DASHBOARD
+  process.env.LRC_NO_BROWSER_OPEN = '1' // 不真的拉浏览器
+  const dir10 = mkdtempSync(join(tmpdir(), 'lrc-selftest10-'))
+  const prober10 = { exists: () => true, isDir: () => true, tcp: async () => false, http: async () => ({ ok: false, status: 0 }) }
+  const rig10 = makeCtx()
+  apply(rig10.ctx, {
+    dataDir: dir10,
+    declaredCapabilities: [{ id: 'comfyui', appPath: dir10 }],
+    autoProbe: true, probeTimeoutMs: 40, __prober: prober10,
+    dashboard: { port: 0, autoOpen: true, enabled: 'auto' },
+  })
+  const T10 = rig10.tools
+  // 模拟 AI 先用 open:false 静默启动面板（例如版本核对）→ 不弹浏览器
+  const od10 = await T10.get('lrc_open_dashboard').execute({ open: false }, { agent: { id: 'sess-10' } })
+  check('静默启动面板（open:false）不打开浏览器', od10.data.ok === true && Boolean(rig10.ctx.__lrc.dashboard?.url) && rig10.ctx.__lrc.browserOpens === 0, `opens=${rig10.ctx.__lrc.browserOpens}`)
+  // 开始编排任务（状态变化 + 活跃）→ 补弹一次
+  const pw10 = await T10.get('lrc_plan_workflow').execute({ goal: '出图', steps: [{ title: '冒烟出图', capability: 'comfyui', phase: 'smoke' }] }, { agent: { id: 'sess-10' } })
+  await tick(120)
+  check('开始编排任务（lrc_plan_workflow）时主动弹出控制台一次', rig10.ctx.__lrc.browserOpens === 1, `opens=${rig10.ctx.__lrc.browserOpens} wf=${pw10.data.workflowId}`)
+  rig10.ctx.__lrc._saveState()
+  await tick(80)
+  check('同一进程内不会重复弹浏览器', rig10.ctx.__lrc.browserOpens === 1, `opens=${rig10.ctx.__lrc.browserOpens}`)
+  await rig10.ctx.__lrc.dashboard?.close?.()
+  rmSync(dir10, { recursive: true, force: true })
+
+  // 正常路径：启动时不弹；第一次编排任务时启动面板并弹浏览器
+  const dir11 = mkdtempSync(join(tmpdir(), 'lrc-selftest11-'))
+  const rig11 = makeCtx()
+  apply(rig11.ctx, {
+    dataDir: dir11,
+    declaredCapabilities: [{ id: 'comfyui', appPath: dir11 }],
+    autoProbe: true, probeTimeoutMs: 40, __prober: prober10,
+    dashboard: { port: 0, enabled: 'auto' }, // autoOpen 默认 true
+  })
+  await rig11.ctx.__lrc.dashboardReady
+  await tick(150) // 等 declareFromConfig 探测登记完成（异步）
+  check('autoOpen 默认 true 时启动仍不弹（dashboard 为 null、browserOpens=0）', rig11.ctx.__lrc.dashboard === null && rig11.ctx.__lrc.browserOpens === 0, `opens=${rig11.ctx.__lrc.browserOpens}`)
+  await rig11.tools.get('lrc_plan_workflow').execute({ goal: '出图', steps: [{ title: '冒烟出图', capability: 'comfyui', phase: 'smoke' }] }, { agent: { id: 'sess-11' } })
+  for (let i = 0; i < 40 && !rig11.ctx.__lrc.dashboard?.url; i++) await tick(50)
+  await tick(80)
+  check('开始编排任务时自动启动面板并主动弹浏览器', Boolean(rig11.ctx.__lrc.dashboard?.url) && rig11.ctx.__lrc.browserOpens === 1, `opens=${rig11.ctx.__lrc.browserOpens}`)
+  await rig11.ctx.__lrc.dashboard?.close?.()
+  rmSync(dir11, { recursive: true, force: true })
+  delete process.env.LRC_NO_BROWSER_OPEN
+
   process.env.LRC_NO_DASHBOARD = '1'
   rmSync(dir6, { recursive: true, force: true })
 } finally {

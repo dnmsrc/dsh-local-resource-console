@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.6.2 - 2026-12-28
+
+需求：在 dsh 客户端里主动用插件编排/调度任务时，要自动弹出「本地资源自动调度控制台」浏览器窗口；并且插件本身要有显式配置。
+
+### 改动
+
+- **`cordis.patch.yml` 显式配置**：把原来注释掉的 `dashboard:` 段打开为默认值——`enabled: auto`、`autoOpen: true`、`port: 8790`、`reuseExisting: false`、`activeWindowMin: 30`（代码默认与之一致；profile 不覆盖即生效）。
+- **修复“静默启动后不弹”的漏洞**：此前若先调用过 `lrc_open_dashboard{open:false}`（例如做版本核对），面板已存在，`onStateChange` 直接 return，之后开始任务也不会弹浏览器。现在记录 `browserOpened`：任务状态变化且活跃时，若面板已静默启动且尚未弹过浏览器 → **补弹一次**；同一进程只弹一次，不重复。`console_.browserOpens` 计数供诊断/测试。
+- `openInBrowser()` 支持 `LRC_NO_BROWSER_OPEN=1`（返回 true 但不真的拉浏览器），供单测/无头环境使用。
+
+### 触发时机（默认配置）
+
+1. 重启 dsh：不启动面板、不弹浏览器（1.6.1）。
+2. 会话里开始编排/调度任务（`lrc_plan_workflow` / `lrc_acquire` / `lrc_delegate` / `lrc_update_workflow` 等状态变化，且 `isActive()` 为真）：自动启动 `http://127.0.0.1:8790/` 并用默认浏览器弹出一次；此前静默启动过的也会此时补弹。
+3. 之后本进程不再重复弹；`lrc_open_dashboard{open:true}` 可手动再弹。
+
+### 验证
+
+- `selftest` **96/96**（新增 5 项：静默启动不弹、`lrc_plan_workflow` 补弹一次、不重复、autoOpen 默认 true 启动不弹、首次编排启动面板并弹浏览器），`selfcheck 25/25`、`e2e-dsh 7/7`。
+
 ## 1.6.1 - 2026-12-28
 
 用户反馈：重启 dsh 后（还没执行任何命令）状态面板又自动打开并弹了浏览器。原因：18:49 那次失败的 workflow `wf-my75n0un-al98`（s1 残留 `running`、s2/s3 `pending`）留在 `state.json` 里，`auto` 模式启动时调用 `isActive()` 把它当成“未完成工作流” → 启动面板。
