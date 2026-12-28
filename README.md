@@ -69,6 +69,7 @@
 | 冲突任务完成后恢复并继续 | `lrc_release` 把租约授予等待者并通过 `agent.steer()` 注入恢复消息唤醒；`lrc_resume_session` 可手动兜底 |
 | 动态编排 + 动态调整可执行工作流（**不做固定模板**） | `lrc_plan_workflow { goal, steps }`：会话侧 AI 按用户需求与已登记能力提交步骤（`phase: smoke` 最小量 + `main` 正式）；`lrc_update_workflow` 标记后重算下一步/阻塞/闸门 |
 | 对暂不可行的部分标明边界 | 未声明能力 / 已声明但未探测到应用 / 步骤失败 / 依赖阻塞 → `boundaries` 与每步 `boundary` |
+| **1.6.5**：“现在正在做什么”日志框最新进度在底部，需向下滚动才看得到 | 日志框改为**最新在上**（倒序、统一换行、去空行；刷新时滚动回顶部即当前进度）；meta 标注“最新在上”；运行中/失败/成功三种日志都生效 |
 | **1.6.4**：端口被旧实例占着时默认顺延到 8791/8792 并弹新窗口（页面可能因旧实例退出而打不开）；测试/预览脚本在无守卫时也可能弹出随机端口 | 目标端口已有本插件面板时**默认复用**（`reuseExisting` 默认改为 true，不再漂移端口/开新窗）；`selftest`/`e2e-dsh` 全局设置 `LRC_NO_BROWSER_OPEN=1`，任何测试都不会再拉系统浏览器 |
 | **1.6.3**：旧失败/残留工作流把最新任务的面板判定带偏（显示“工作流阻塞/上次失败”，实际新任务正常） | 概览判定只针对当前活动工作流（运行中 job/租约所属 → 最近更新的未完成工作流）：`failedStep`/`blockedGate`/`orphans`/`lastJob` 判定均限定在该工作流内；能力未监听提示只列当前工作流还需用到的能力 |
 | **1.6.2**：先 `lrc_open_dashboard{open:false}` 静默启动后，开始编排任务时浏览器不弹；插件默认配置里 dashboard 段是注释 | 插件 `cordis.patch.yml` 显式写入 `dashboard: { enabled: auto, autoOpen: true, port: 8790, activeWindowMin: 30 }`；**静默启动过也会在任务真正开始时补弹一次浏览器**（每进程只弹一次，不重复）；`LRC_NO_BROWSER_OPEN=1` 供测试禁弹 |
@@ -338,7 +339,7 @@ node test/mock-llm.mjs 8791 :: 只起 mock LLM 供手工调试
 3. 以 `DSH_HOME=test-home` 运行 `dsh --profile headless --patch test/e2e-mock.patch.yml "请查询本地资源调度台状态并汇报"`；
 4. 断言：会话 exit 0、输出 `MOCK_FINAL: 已调用 lrc_status 并收到结果`、日志无加载/重复注册告警、`test-home/data/.../registry.json` 已由初始化探测写入 `local_llm` 与 `comfyui` 的应用位置。
 
-> 实测结果（1.6.4，2026-12-28）：selfcheck **25/25**；selftest **99/99**；e2e-dsh **7/7**（恢复到 `D:/model/Strata-0.2.23` + 端口 1234 健康检查；`comfyui` 找到 `D:/Program Files (x86)/comfyui/main.py`）。
+> 实测结果（1.6.5，2026-12-28）：selfcheck **25/25**；selftest **99/99**；e2e-dsh **7/7**（恢复到 `D:/model/Strata-0.2.23` + 端口 1234 健康检查；`comfyui` 找到 `D:/Program Files (x86)/comfyui/main.py`）。
 
 ## 边界与已知限制（如实）
 

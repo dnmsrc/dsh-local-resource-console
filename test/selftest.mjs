@@ -444,7 +444,7 @@ try {
     const ping = await (await fetch(dash6.url + 'api/ping')).json()
     check('/api/ping 返回本插件标识与端口', ping.app === 'dsh-local-resource-console' && ping.port === dash6.port, JSON.stringify(ping).slice(0, 90))
     const html = await (await fetch(dash6.url)).text()
-    check('面板首页返回 HTML（含标题与自动刷新脚本）', /本地资源自动调度控制台/.test(html) && /\/api\/overview/.test(html), `${html.length} 字节`)
+    check('面板首页返回 HTML（含标题、自动刷新脚本与最新在上日志）', /本地资源自动调度控制台/.test(html) && /\/api\/overview/.test(html) && /logNewestFirst/.test(html), `${html.length} 字节`)
     const ov = await (await fetch(dash6.url + 'api/overview')).json()
     check('/api/overview 返回可判定状态', ['running', 'waiting', 'stalled', 'failed', 'blocked', 'done', 'idle'].includes(ov.verdict) && typeof ov.headline === 'string', ov.verdict)
     const meta = JSON.parse(readFileSync(join(dir6, 'dashboard.json'), 'utf8'))
