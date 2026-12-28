@@ -65,7 +65,7 @@
           enabled: auto         # auto=启动不弹、任务开始才弹；true=启动即常开；false=禁用
           autoOpen: true        # true=任务开始时主动打开浏览器；false=只起服务不弹窗
           port: 8790            # 首选端口；被占用自动 +1（最多试 8 个）
-          reuseExisting: false  # true = 该端口已是本插件面板则复用（多 dsh 进程时慎用）
+          reuseExisting: true   # 1.6.4 默认复用同端口已有面板（不漂移端口/不重复开窗）；多 dsh 进程各自状态才设 false
           activeWindowMin: 30   # 未完成工作流多少分钟内算“活跃”（陈旧/失败遗留不触发）；0=不按时间过滤
         probeTimeoutMs: 1200
         # 自动唤醒后注入给会话的消息前缀（可改成本项目约定语气）

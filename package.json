@@ -1,6 +1,6 @@
 {
   "name": "dsh-local-resource-console",
-  "version": "1.6.3",
+  "version": "1.6.4",
   "private": true,
   "description": "本地资源自动调度控制台：dsh 插件。会话初始化时接收并探测本地能力（Strata 本地模型 / ComfyUI / LoRA 训练），登记应用位置；由会话侧 AI 按任务依赖调用、互斥切换与协调；冲突时挂起会话保留进度，释放后自动恢复；动态生成/调整工作流并标注不可行边界。",
   "type": "module",

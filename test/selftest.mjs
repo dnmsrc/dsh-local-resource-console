@@ -4,8 +4,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply } from '../lib/index.js'
 
-// 单测默认不启动状态面板/不弹浏览器（第 15 段单独测面板）
+// 单测默认不启动状态面板/不弹浏览器（第 15 段单独测面板）；全程禁止真的拉起系统浏览器
 process.env.LRC_NO_DASHBOARD = '1'
+process.env.LRC_NO_BROWSER_OPEN = '1'
 
 const results = []
 const check = (name, ok, detail = '') => { results.push({ name, ok: Boolean(ok), detail }); console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? `  — ${detail}` : ''}`) }
@@ -630,7 +631,19 @@ try {
   check('开始编排任务时自动启动面板并主动弹浏览器', Boolean(rig11.ctx.__lrc.dashboard?.url) && rig11.ctx.__lrc.browserOpens === 1, `opens=${rig11.ctx.__lrc.browserOpens}`)
   await rig11.ctx.__lrc.dashboard?.close?.()
   rmSync(dir11, { recursive: true, force: true })
-  delete process.env.LRC_NO_BROWSER_OPEN
+
+  // 1.6.4：目标端口已有本插件面板时默认复用（不再顺延端口并重复弹浏览器窗口）
+  const dir12 = mkdtempSync(join(tmpdir(), 'lrc-selftest12-'))
+  const rig12a = makeCtx()
+  apply(rig12a.ctx, { dataDir: dir12, declaredCapabilities: [], autoProbe: false, probeTimeoutMs: 40, dashboard: { port: 0, enabled: true, autoOpen: false, reuseExisting: false } })
+  const da12 = await rig12a.ctx.__lrc.dashboardReady
+  const port12 = da12?.port
+  const rig12b = makeCtx()
+  apply(rig12b.ctx, { dataDir: dir12, declaredCapabilities: [], autoProbe: false, probeTimeoutMs: 40, dashboard: { port: port12, enabled: 'auto', autoOpen: false } })
+  const od12 = await rig12b.tools.get('lrc_open_dashboard').execute({ open: false }, { agent: { id: 'sess-12' } })
+  check('端口已有本插件面板时默认复用（不漂移到下一个端口）', Boolean(port12) && od12.data.ok === true && od12.data.reused === true && od12.data.port === port12, JSON.stringify({ reused: od12.data.reused, port: od12.data.port, expect: port12 }))
+  await rig12a.ctx.__lrc.dashboard?.close?.()
+  rmSync(dir12, { recursive: true, force: true })
 
   process.env.LRC_NO_DASHBOARD = '1'
   rmSync(dir6, { recursive: true, force: true })

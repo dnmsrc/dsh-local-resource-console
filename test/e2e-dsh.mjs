@@ -77,6 +77,7 @@ const env = {
   DSH_PERMISSION_MODE: 'danger-full-access',
   LOCAL_API_KEY: 'mock',
   PYTHONUTF8: '1',
+  LRC_NO_BROWSER_OPEN: '1',
 }
 const task = '请查询本地资源调度台状态并汇报'
 const child = spawn('dsh', ['--profile', 'headless', '--patch', 'test/e2e-mock.patch.yml', task], {
