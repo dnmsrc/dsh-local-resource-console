@@ -1,0 +1,17 @@
+# 测试/预览产物（含指向本机 ~/.dsh 的目录联接与临时 DSH_HOME，绝对不能入库）
+test-home/
+node_modules/
+data/
+data_*/
+*.log
+*.tmp
+
+# OS / 编辑器
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Python（若有辅助脚本）
+__pycache__/
+*.pyc

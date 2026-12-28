@@ -1,0 +1,169 @@
+# Changelog
+
+## 1.4.1 - 2026-12-28
+
+用户反馈：dsh 重启后**每打开一个历史会话**都多了一条「【本地资源调度台已就绪】…」用户消息（12 月 25 日的无关旧会话里也出现）。排查：`agent/created` 事件不只用于新会话——payload 带 `source: SessionStartSource = 'startup' | 'resume' | 'clear' | 'compact'`，dsh 重启后恢复/打开旧会话是 `resume`、上下文压缩是 `compact`；插件旧代码只看 `agent` 不看 `source`，于是给每个被恢复的旧会话都 `agent.inject()` 了一条 user 消息（还会写进会话历史）。
+
+### 修复
+
+- `agent/created` 监听按 `payload.source` 分流：**仅 `'startup'`（或宿主未提供 source 的兼容情形）才注入能力摘要**；`resume` / `compact` / `clear` 只做能力登记探测，不再向会话写入消息。
+- 系统提示节 `local-resource-console:policy` 末尾追加状态面板 URL（`console_.dashboard.url`）——系统提示不进会话历史，旧会话恢复后仍能看到面板地址与规则，不依赖注入消息。
+- 新增配置 `injectCapabilitySummary: false` 可完全关闭新会话的摘要注入（能力清单与面板 URL 仍在系统提示里）。
+- **测试隔离**：`selftest` 第 1 段（rig1）与 rig2 之前没注入 mock prober，`tcp` 走真实探测——Strata(1234) 恢复在线后，挂起/切换段 12 项断言因 `blocked_by_running` 连锁失败（之前 78/78 只是恰逢训练中 1234 关闭）。现给两者统一注入 `OFFLINE_PROBER`（端口/HTTP 恒不可用），`selftest` 不再依赖本机真实服务状态。
+- 说明：已经写入旧会话历史的那条消息无法由插件撤回（是 user 消息记录），可在会话里忽略/删除；升级重启后打开旧会话不会再新增。
+
+### 验证
+
+- `selftest` **79/79**（新增 resume/compact 不注入断言；连跑 2 次稳定，Strata 在线状态下通过）、`selfcheck 25/25`、`e2e-dsh 7/7`。
+
+## 1.4.0 - 2026-12-28
+
+用户反馈：面板能看状态但**看不懂任务进行到哪、出没出问题**（顶部只写“执行步骤命令中（runCommand）· 步骤 s3”，训练进度在 `logs/s3_train.log` 里看不到）。重做界面 + 加通用“活动探测”。
+
+### 新增（后端）
+
+- `readJobActivity(job)`：对运行中委托任务只读探测 `job.cwd/logs/` 最新 `*.log` 尾部，解析 tqdm 进度行（`56/1000 [07:39<2:11:23, 8.35s/it, avr_loss=6.49, loss=…]` → 当前/总步数、秒/步、ETA、loss、日志年龄），并从 `logs/progress.txt` 取当前 stage；无 `logs/` 或格式不符时返回 null（回退 run.log）。
+- `collectOverview` 新增 `progress`（`training`：current/total/pct/secPerIt/etaAt/loss/logAgeSec/lastLine；`step`：未解析到步数时的占位）与 `activeWorkflowGoal`；running 的 headline 改为口语化的一句话，如「第 3/3 步「s3 LoRA 网络训练」：进度 164/1000 步（16.4%），约 7.9 秒/步，预计 16:58 完成」；日志新鲜（≤60s）/停滞（>180s）给提示。
+- `VERDICT_LABEL` / `JOB_STAGE_TEXT` 口语化：正常推进中 / 等待继续 / 可能中断了 / 出错了 / 卡住了 / 全部完成 / 空闲；`jobs[]` 增加 `cwd`、`activity`。
+- 修复模板字符串转义坑：内嵌脚本里的 `\(` 与 `'\n'` 必须双写，否则 `shortTitle` 正则失效（标题被清空）与字符串换行语法错误。
+
+### 新增（界面）
+
+- 全新浅色卡片式 UI：彩色 Hero（状态徽章 + 一句话结论 + 目标 + **进度条**（当前步数/百分比/loss；速度/ETA/日志更新时间）+ 提示列表）。
+- 「任务进度」步骤卡片（横向 3 卡：序号、状态色、能力/阶段、可折叠详情）+ 闸门进度条。
+- 「现在正在做什么」实时日志（run.log 尾 + tqdm 进度行）、「执行记录」逐条（时间/结果徽标/步骤/退出码/耗时/失败原因）、「电脑资源」内存/显存/GPU 三条进度条、「本地应用」实时端口状态。
+- `test/dashboard-preview.mjs` 复制 `jobs/` 一并进预览目录。
+
+### 验证
+
+- `selftest` **78/78**（新增训练进度解析 progress/headline 用例）、`selfcheck 25/25`、`e2e-dsh 7/7`；用真实 state 副本预览截图 `test-home/dashboard-v2.png`（156→164/1000 步、ETA 16:58、loss 5.6、步骤 1/2 已完成、3 进行中）。
+
+## 1.3.1 - 2026-12-28
+
+来自 14:47 现场（s3 正式训练 1000 步正在跑，约 8.2s/步、预计 ~2h20m）的三处小优化：
+
+- **默认 `runTimeoutSec` 14400 → 28800（8h）**：1000 步 LoRA 训练 ~2~4 小时，原 4h 上限贴边，速一慢就会被插件误杀。长训练可在 steps/能力声明显式设更大值或 `0`（不超时）；policy 第 8 条已提示。
+- **面板运行中任务实时日志**：`/api/overview` 对 `running` 的委托任务读取 `<dataDir>/jobs/<jobId>.run.log` 尾部 6KB（`liveTail`），页面显示训练进度行（`steps: 8/1000`、`avr_loss`），并显示「已运行 Nm」。
+- **面板能力健康实时端口探测**：不再只信 registry 的旧探测快照（委托停掉 Strata 后 1234 已关，旧快照还显示“运行中”）。`/api/overview` 对已声明能力做 2 秒缓存的 TCP 探测（经 `console_.prober.tcp`，不写 registry）→ 页面正确显示 运行中 / 未监听。
+
+测试：selftest 增至 77 项（新增运行中 job 的 liveTail 断言），selfcheck 25/25、e2e 7/7。
+
+## 1.3.0 - 2026-12-28
+
+需求：会话断线后只能翻聊天记录猜「任务还在不在跑」。新增**状态面板**（只读仪表盘），并把 1.2.2（对方添加的“停止感知资源预检”）保留。
+
+### 新增：状态面板 `lib/dashboard.js`
+
+- 插件 `apply()` 时在 `127.0.0.1:8790`（被占用自动 +1，最多 8 个端口）起本地 HTTP 服务，并用系统默认浏览器自动打开；页面每 1.5s 轮询 `/api/overview` 自动刷新。
+- 顶部横幅给出结论：`running` 运行中（含 job 阶段：停让位/执行/重启/唤醒）、`waiting` 等待中、`stalled` 疑似中断（>10 分钟无进展 或 残留 running 步骤）、`failed` 已失败（最近委托失败，带退出码/错误）、`blocked` 已阻塞、`done` 已完成、`idle` 空闲。
+- 页面区块：工作流与步骤（smoke/main、状态、note、边界、闸门进度条）、委托任务（stops/restarts/wakeOk/警告/日志末尾 900 字符）、租约/等待/挂起会话、能力健康（端口/位置）、RAM/GPU 实时条（GPU 可选采样 `nvidia-smi`）、时间信息。
+- 辅助路由 `/api/ping`（`{ app, version, pid, port }`）、`/api/overview`（JSON）；`dataDir/dashboard.json` 记录 `{ url, port, pid, version, startedAt, heartbeatAt }`。
+- 配置 `dashboard: { enabled, autoOpen, port, reuseExisting }`；`LRC_NO_DASHBOARD=1` 环境变量可整体关闭（单测/e2e 用）。
+- 新会话注入的能力摘要附带面板 URL。
+- `index.js` 挂接 `console_.dashboardReady`（测试可直接 await）、`ctx.on('dispose')` 关闭服务。
+
+### 测试与文档
+
+- `test/selftest.mjs` 75 项：新增概览判定（failed / idle / running）、真实起临时端口面板、`/api/ping`、`/` HTML、`/api/overview`、`dashboard.json`；单测默认 `LRC_NO_DASHBOARD=1`，仅面板段开启。
+- `test/e2e-dsh.mjs` 的测试 profile 加 `dashboard: { enabled: false, autoOpen: false }`（避免 e2e 弹浏览器）。
+- `test/dashboard-preview.mjs`：复制真实 `state.json/registry.json` 到临时目录起预览面板（不改源）。
+- `selftest 75/75`（连跑 3 次稳定）、`selfcheck 25/25`、`e2e-dsh 7/7`。
+
+## 1.2.2 - 2026-12-28
+
+修复委托资源预检死结：**模型本身就是 local_llm（Strata）的会话永远无法委托**——`delegate()` 的资源预检发生在 `stopCommand` 执行之前，Strata 常驻（约 46.84 GiB 内存）时可用内存（约 10.9 GiB）必然低于 lora_training 要求（25.4 GiB），`dryRun` 与正式委托都返回 `insufficient_resources`；而委托的意义正是先停 Strata 再跑训练。
+
+### 修复
+
+- `delegate()` 资源预检移到运行态审计之后，并做**停止感知**：同组且配置了 `stopCommand` 的能力，其 `freedRamMb`/`freedVramMb`（停止即将释放的占用足迹）折算进可用量再比较；未配 `stopCommand` 的阻塞者不折算（确实不会释放，照旧拒绝）。
+- `insufficient_resources` 的错误文本与 `have` 字段带上 `willFreeRamMb`/`willFreeVramMb` 折算明细；`lrc_delegate { dryRun: true }` 新增 `willStopFrees` 字段，让折算量可见、可核对。
+
+### 新增
+
+- `BUILTIN.local_llm` / `BUILTIN.strata` 内置模板新增 `freedRamMb: 47000` / `freedVramMb: 9500`（Strata expert arena 常驻足迹，按机型实测调整，声明里可覆盖）；预检对登记条目缺字段时回退读内置模板，不依赖 registry 重新登记。
+
+## 1.2.1 - 2026-12-28
+
+来自 13:49 的复现：那边 AI 写好 `stop_strata.ps1` 后**直接实跑验证**，把支撑本会话的 Strata(1234) 停掉 → 本轮模型请求 `ECONNREFUSED` 断线 → 训练再次没启动；同时对方环境 `selftest` 偶发/稳定报 61/62。
+
+### 修复
+
+- `statusText()`：`等待队列` 行不再被漂移提示（在线但无租约）的 `else` 吞掉——这正是对方机器上 61/62 的原因（本机 1234 在跑时漂移段触发，`等待队列` 字样缺失）。
+- `_runJob()`：委托 job 的终态（`succeeded`/`failed`）改到「释放租约 → 重启被停能力 → 唤醒会话」全部完成后才写入；新增 `stage`（stopping/running/restoring/waking/done）；恢复阶段用 try/catch 兜底，异常也会落到终态。修复测试轮询到 `succeeded` 时 `restarts`/`wakeOk` 尚未写入的竞态。
+
+### 新增
+
+- `lrc_validate_commands`（第 10 个工具）：静态校验已声明能力的 `stopCommand`/`startCommand`/`runCommand`/`smokeCommand`——程序能否在 PATH/路径中解析、参数里的脚本文件（`.ps1/.sh/.py/.bat/.cmd/.js/.mjs`）是否存在；**不执行任何命令**。
+- `lrc_delegate { dryRun: true }`：预演委托——走完全部前置校验（闸门、能力、资源、运行态审计）并做命令静态校验，返回 `willStop`、每条命令的解析问题、`missingStopCommand`/`missingStartCommand`、`runCheck`；不创建 job、不改租约、不执行命令。
+- policy 7.1/7.2：明确禁止在会话里为“验证脚本”手工实跑 stop/start 命令；命令写进 `declaredCapabilities` 后先 `lrc_validate_commands`、再 `dryRun` 预演，正式委托由 `lrc_delegate` 在 `turn/end` 后执行。
+- `lrc_status` 对“停在 running 但无租约/无任务/无终态 job”的步骤给出残留提示（疑似上次会话中断遗留，可 `lrc_update_workflow` 标回 pending）。
+
+### 验证
+
+- `selftest` **66/66**（连跑 6 次稳定）、`selfcheck` **25/25**、`e2e-dsh` **7/7**。
+
+## 1.2.0 - 2026-12-28
+
+来自 13:07 的真实事故复盘：**会话的模型本身就是 local_llm（Strata 1234）**；1.1.0 正确返回 `blocked_by_running` 后，那边 AI 按提示停了 Strata 两层 → 自己的模型请求 `ECONNREFUSED` 断线 → 本轮失败 → 无人继续执行。仅靠 policy 文字无法解决"停掉自己的模型"这个死结。
+
+### 新增：后台委托执行（`lrc_delegate`，解决"停模型 = 断自己"）
+
+- 能力声明新增 `stopCommand` / `startCommand`（如 Strata 及其 supervisor 的停/启命令）、`runCommand` / `runCwd` / `runEnv` / `runTimeoutSec`（该能力要执行的步骤命令）、`smokeCommand` / `smokeEnv`。
+- 新工具 `lrc_delegate { workflowId, stepId? }`：本轮回复后，插件在**后台**完成「停同组仍在运行的能力（stopCommand）→ 授予租约 → 执行步骤 runCommand（或 smokeCommand）→ 释放 → 重启被停能力（startCommand，等端口就绪）→ 注入恢复消息唤醒本会话」。
+- 触发时机：插件监听宿主 `session/event` 的 `turn/end`（`notifyTurnEnd`）后再启动——此时会话已结束本轮，停 1234 不会再打断模型请求；另有 `delegate.fallbackMs` 兜底。
+- 严格边界：**插件只执行声明的命令**（不接受模型随口给的任意 shell）。未配 `runCommand` → `no_run_command`；阻塞能力未配 `stopCommand` → `needs_stop_command`；资源不足 → `insufficient_resources`。
+- job 状态落 `state.json`（`jobs`），日志写 `<dataDir>/jobs/<jobId>.{stop.*,run,start.*}.log`；`lrc_status` 显示委托任务；完成后的唤醒消息带退出码、日志路径、stops/restarts。
+
+### 新增：动态编排 + 最小量测试闸门（不再依赖固定模板）
+
+- `lrc_plan_workflow` 新增 `steps` 参数：由会话侧 AI 按用户需求与已登记能力给出步骤 `[{ title, capability, phase: "smoke"|"main", runCommand?, runCwd?, runEnv?, dependsOn?, note? }]`；返回可行性、边界、闸门状态与下一步，AI 据此调整后再提交（**动态编排**；不传 `steps` 时才退化为内置规则式）。
+- **最小量测试闸门**：默认要求至少一个 `phase:"smoke"` 步骤（最小参数/最小样本/单步），其余 `phase:"main"`（默认）。`smoke` 全部 `done` 前：`nextStep` 只放行 smoke 步骤，`lrc_acquire` / `lrc_delegate` 对 main 步骤返回 `smoke_required`；smoke 步骤失败则闸门 `blocked`。无 smoke 步骤 → `gate.status = missing_smoke` 并在 boundaries 提示补 smoke；`skipSmoke: true` 才显式跳过。
+- 步骤级 `runCommand`/`runCwd`/`runEnv` 覆盖能力默认；smoke 步骤优先用步骤命令 → `cap.smokeCommand`（叠加 `cap.smokeEnv`）→ `cap.runCommand`。
+- 闸门状态 `wf.gate = { required, status, done, total }` 在 plan / update / status 中同步；`lrc_update_workflow` 标记 smoke `done` 即 `passed`（wake 消息提示 AI 核对最小量结果后再标 done）。
+- 系统提示节更新为 9 条（动态编排 + smoke 先行 + delegate）；`blocked_by_running` 文本指向 `lrc_delegate`。
+
+### 测试
+
+- selftest 45 → **62** 项：delegate 闭环（stop→run→start、释放租约、唤醒、日志/命令记录；缺 runCommand 拒绝）、动态编排（smoke+main、缺 smoke、skipSmoke）、闸门（未过拒绝 main、smoke done 解锁、smoke 用 smokeCommand）。
+- selfcheck 25/25、e2e 7/7 不变；`docs/AI_INSTALL_AUTOMATION.md` 验收数字同步 62/62。
+
+## 1.1.0 - 2026-12-28
+
+来自 2026-12-28 上午真实失败：LoRA 训练 `s2_text` 加载 25 GiB 文本编码器时 `numpy._core._exceptions._ArrayMemoryError: Unable to allocate 125. MiB`；原因是 1234 的 Strata 被杀后又被 `serve.server` supervisor 几秒内拉起，GPU/内存被重新占用；同时 dsh 会话依赖 1234，停掉后会话 `Connection error: AggregateError (ECONNREFUSED)`。更早 01:30 的失败是 `HF_HOME` 指向不存在的 `D:/ai/.cache/huggingface`（`PermissionError [WinError 5]`）。
+
+### 新增（预检与运行态审计）
+
+- **`lrc_acquire` 授予前运行态审计**（`strictGroupAudit` 默认开）：不看租约表，直接探测同组其它已声明能力（TCP/健康 URL）；仍在运行 → 返回 `blocked_by_running`（含 `blockers[]`、`supervisorHint`、`boundary`）并**拒绝授予**。
+- **`lrc_acquire` 资源预检**：可用物理内存（`os.freemem()`）低于能力要求（`lora_training` 默认 26000 MiB；`probeGpu: true` 时另查 `nvidia-smi` 显存）→ 返回 `insufficient_resources`（带 `need`/`have`/`boundary`）；声明里 `requiredFreeRamMb: 0` 可关闭。
+- **`lrc_release` 释放后复检**：能力端口仍开放 → `stillRunning` 警告（附 supervisor 提示）；释放 `local_llm`/`strata` 时提醒「本会话模型可能是它，停掉会断线，先 `lrc_suspend_session`」。
+- **`lrc_status` 实时刷新**：先 `refreshHealth()` 再输出，新增「⚠ 在线但未被租约持有」漂移段（supervisor 自动拉起/外部启动）。
+- **`lrc_update_workflow` 失败自动归类**：`oom` / `connection` / `permission` / `missing_path` / `unknown`，把处置建议写进 `boundaries`，返回 `failureKind` / `advice`。
+- `registry.js`：`probe` 新增 `portOpen`；内置 `requiredFreeRamMb` / `requiredFreeVramMb` / `supervisorHint`。
+- 系统提示节（`local-resource-console:policy`）新增第 5–7 条：`blocked_by_running` 不得绕过、`insufficient_resources` 不得硬跑、本地模型会话不要先杀 1234。
+- 测试：selftest 35 → **45** 项（审计/预检/复检/失败分类/漂移），`__prober`/`__resourcesProvider` 可注入保证确定性；e2e 仍 7/7。
+
+## 1.0.0 - 2026-12-28
+
+首个可运行版本（独立目录，零第三方依赖）。
+
+### 新增
+
+- **dsh 插件形态**：`package.json`（`type: module`、`dsh.bundle.patch`）+ `cordis.patch.yml`（`insert local-resource-console` + 配置示例与默认探测候选）。
+- **能力声明与登记**：`config.declaredCapabilities` 与工具 `lrc_declare_capabilities`；自动探测路径存在性、入口文件、TCP 端口与 HTTP 健康（`/v1/models`、`/system_stats`），写入 `registry.json`。
+- **会话侧工具（8 个）**：`lrc_declare_capabilities`、`lrc_status`、`lrc_plan_workflow`、`lrc_acquire`、`lrc_release`、`lrc_update_workflow`、`lrc_suspend_session`、`lrc_resume_session`。
+- **互斥租约与等待队列**：`group: gpu` 内同一时刻仅一个能力持有；冲突时挂起会话、保存检查点并排队，释放时把资源授予等待者。
+- **会话挂起/恢复**：`agent.steer()`（回退 `followup()`）注入恢复消息；记录 `wakeOk/wakeError`；`lrc_resume_session` 手动兜底；支持显式 `lrc_suspend_session`。
+- **工作流**：按目标关键词生成步骤/依赖/可行性；`done/failed/skipped/pending` 更新后重算下一步、阻塞链与 `boundaries`。
+- **宿主接入**：`ctx.systemPrompt.section()` 注册策略节；`agent/created` 时注入已登记能力摘要；`ctx.agents.get()` 唤醒。
+- **测试**：`test/selfcheck.mjs`（结构）、`test/selftest.mjs`（mock 宿主 35 项）、`test/e2e-dsh.mjs`（真实 dsh + 独立 DSH_HOME + mock LLM，7 项）、`test/mock-llm.mjs`。
+
+### 修复 / 实测记录
+
+- Cordis 要求声明注入：`ctx.systemPrompt` 未在 `inject` 中声明会在插件 apply 时直接报 `cannot get property "systemPrompt" without inject` → `inject = ['tools', 'agents', 'systemPrompt']`。
+- 真实 dsh 0.1.5-rc.1 上验证：`dsh plugin --profile headless add .` 安装成功，`--dump-config` 出现 `# == dsh-local-resource-console` 层；headless 会话中 mock LLM 成功调用 `lrc_status` 并收到工具结果。
+- 定位并修复：`lrc_update_workflow` 将步骤标 `failed` 时未把该步自身写进 `boundaries`；`lrc_release` 释放后原会话状态未从 `granted` 复位；`lrc_resume_session` 无参时无法唯一确定挂起会话（优先 `suspended` 再 `granted`）。
+
+### 已知边界
+
+- 不自行启停引擎或杀进程（只登记/互斥/协调/挂起恢复）。
+- 互斥按组而非显存字节；工作流识别为规则式；宿主 Agent 不在线时无法注入恢复消息（需手动 `lrc_resume_session`）。
