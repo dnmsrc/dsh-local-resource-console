@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.6.0 - 2026-12-28
+
+真实故障（18:49，用户截图「本轮运行失败 Connection error.: AggregateError (ECONNREFUSED)」）：那边 AI 调 `lrc_delegate` 委托 smoke 出图，插件停掉 Strata 时本会话模型请求被打断 → 重试 5/5 失败、整轮中断；且 40 秒后 smoke 命令自身也失败（`ValueError: MiniMax-H3 generation requires --task`）。
+
+### 根因（两个叠加）
+
+1. **3 秒兜底早于「本轮真正结束」**：`_armAfterTurn` 用固定 `fallbackMs=3000` 触发停模型，而模型在 `lrc_delegate` 返回后还要再发一次请求生成最终回复（Agent 仍 `running`）；这次请求途中 Strata 被停 → `ECONNREFUSED`，会话本轮直接失败、收不到唤醒。
+2. **`sessionId` 被写成占位符 `"current"`**：本轮 workflow/job 的 sessionId 是 `current`（历史都是真实 `session-…`）。后果：`turn/end` 的 `session.id` 永远对不上（委托只能靠 3s 兜底）、唤醒时 `ctx.agents.get('current')` 找不到 Agent（`wakeOk=false`）。
+
+### 修复
+
+- **等 Agent 空闲再停模型**：`index.js` 监听 `agent/status`（`idle` → `console_.notifyAgentIdle(agent.id)`）并提供 `console_.agentStatus()`；`engine.js` 的 `_afterTurnTick` 到点后若 Agent 仍 `running` 则每 `delegate.busyPollMs`（默认 1000ms）复查，直到 `idle` 才停模型/开跑；超过 `delegate.maxBusyWaitSec`（默认 180s）才强制放行并写 warning。`turn/end` 走同一检查。
+- **sessionId 解析与占位符驳回**：`console_.resolveSessionId(candidate, exec)`：显式 sessionId 必须真实在线才采用 → 否则用工具执行的 `exec.agent.id` → 否则唯一在线 Agent；`"current"/"unknown"/…` 绝不写入 workflow/job。`tools.js` 全部改用该解析；`lrc_resume_session` 同样解析。旧数据在 `notifyAgentIdle` / `delegate` 接受时自愈为真实 id。唤醒对占位符 sessionId 且仅一个在线 Agent 时兜底送达。
+- **委托失败自动把步骤标 `failed`**（`applyStepUpdate`，note 写「退出码 + 日志末行」，同时阻塞下游/闸门），不再让步骤停在 `running` 只留 job failed。
+- policy 第 8 条：说明会等 Agent idle 才停模型、调用后不要继续调工具/发消息、不要传 `current` 之类 sessionId。
+
+### 验证
+
+- `selftest` **88/88**（新增 5 项：占位符 sessionId 纠正、Agent running 时到点不停模型、`agent/status=idle` 后才执行、唤醒送达、失败自动标步骤），`selfcheck 25/25`、`e2e-dsh 7/7`。
+
 ## 1.5.0 - 2026-12-28
 
 反馈：重启 dsh 时状态面板也自动启动（并弹浏览器），不希望空闲重启也这样。根因是 1.3.0 起按用户“使用时自动弹出页面”的需求把默认设为 `dashboard.enabled: true` + `autoOpen: true`，于是每次 dsh 启动都起 8790 并打开浏览器。

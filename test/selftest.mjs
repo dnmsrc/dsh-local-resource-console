@@ -462,6 +462,62 @@ try {
   await d8?.close?.()
   rmSync(dir8, { recursive: true, force: true })
 
+  // ---------- 17. 1.6.0：等 Agent 空闲再停模型（防 ECONNREFUSED）+ sessionId 占位符纠正 + 失败自动标步骤 ----------
+  process.env.LRC_NO_DASHBOARD = '1' // 本段不测面板：避免自动起面板/弹浏览器
+  const dir9 = mkdtempSync(join(tmpdir(), 'lrc-selftest9-'))
+  const stopMark9 = join(dir9, 'stop.txt')
+  const runMark9 = join(dir9, 'run.txt')
+  const startMark9 = join(dir9, 'start.txt')
+  const rig9 = makeCtx()
+  const agent9 = makeAgent('sess-9')
+  agent9.status = 'running' // 模拟：本轮回复结束但模型仍在生成 / 下一轮在途
+  rig9.agents.set('sess-9', agent9)
+  const net9 = { 1234: true }
+  const prober9 = { exists: () => true, isDir: () => true, tcp: async (p) => Boolean(net9[String(p)]), http: async () => ({ ok: false, status: 0 }) }
+  apply(rig9.ctx, {
+    dataDir: dir9,
+    dashboard: { enabled: false },
+    declaredCapabilities: [
+      { id: 'local_llm', stopCommand: mkEval(stopMark9, 'STOP\n'), startCommand: mkEval(startMark9, 'START\n') },
+      { id: 'lora_training', appPath: dir9, runCommand: mkEval(runMark9, 'RUN\n'), runCwd: dir9, requiredFreeRamMb: 100, requiredFreeVramMb: 0 },
+    ],
+    autoProbe: true, probeTimeoutMs: 40, __prober: prober9,
+    __resourcesProvider: async () => ({ totalRamMb: 65536, freeRamMb: 50000, gpuFreeMb: 12000 }),
+    delegate: { fallbackMs: 40, busyPollMs: 40, maxBusyWaitSec: 5, stopWaitSec: 0.1, readyTimeoutSec: 0.5, stopTimeoutSec: 10, startTimeoutSec: 10, runTimeoutSec: 10 },
+  })
+  await tick(120)
+  const T9 = rig9.tools
+  const p9 = await T9.get('lrc_plan_workflow').execute({ goal: '训练一个 LoRA', sessionId: 'current' }, { agent: { id: 'sess-9' } })
+  check('sessionId 占位符 current 被纠正为真实会话 id', rig9.ctx.__lrc.state.workflows[p9.data.workflowId]?.sessionId === 'sess-9', String(rig9.ctx.__lrc.state.workflows[p9.data.workflowId]?.sessionId))
+  const d9 = await T9.get('lrc_delegate').execute({ workflowId: p9.data.workflowId }, { agent: { id: 'sess-9' } })
+  const job9id = d9.data.jobId
+  await tick(260) // 远超 fallbackMs(40ms)
+  check('Agent running 时到点也不停模型（job 仍 queued、未执行 stop）', rig9.ctx.__lrc.state.jobs[job9id]?.status === 'queued' && !existsSync(stopMark9), `${rig9.ctx.__lrc.state.jobs[job9id]?.status} stop=${existsSync(stopMark9)}`)
+  agent9.status = 'idle'
+  rig9.ctx.fire('agent/status', { agent: agent9, status: 'idle' })
+  const deadline9 = Date.now() + 8000
+  while (Date.now() < deadline9) {
+    const st = rig9.ctx.__lrc.state.jobs[job9id]?.status
+    if (st && st !== 'queued' && st !== 'running') break
+    await tick(100)
+  }
+  const job9 = rig9.ctx.__lrc.state.jobs[job9id] ?? {}
+  check('收到 agent/status=idle 后才停模型并执行（succeeded）', job9.status === 'succeeded' && existsSync(stopMark9) && existsSync(runMark9) && existsSync(startMark9), `${job9.status} stop=${existsSync(stopMark9)} run=${existsSync(runMark9)}`)
+  check('空闲触发后唤醒送达原会话 Agent', job9.wakeOk === true && agent9.steered.length > 0, `wakeOk=${job9.wakeOk} steered=${agent9.steered.length}`)
+  // 委托失败 → 步骤自动标 failed（不再停 running），并带退出码
+  const p9b = await T9.get('lrc_plan_workflow').execute({ goal: '再训练一个 LoRA', steps: [{ title: '会失败', capability: 'lora_training', phase: 'smoke', runCommand: [process.execPath, '-e', 'process.exit(3)'] }] }, { agent: { id: 'sess-9' } })
+  const d9b = await T9.get('lrc_delegate').execute({ workflowId: p9b.data.workflowId, stepId: 's1' }, { agent: { id: 'sess-9' } })
+  const job9bId = d9b.data.jobId
+  const deadline9b = Date.now() + 8000
+  while (Date.now() < deadline9b) {
+    const st = rig9.ctx.__lrc.state.jobs[job9bId]?.status
+    if (st && st !== 'queued' && st !== 'running') break
+    await tick(100)
+  }
+  const wf9b = rig9.ctx.__lrc.state.workflows[p9b.data.workflowId] ?? {}
+  check('委托失败自动把步骤标 failed（不残留 running）并写明退出码', wf9b.steps?.[0]?.status === 'failed' && /退出码 3/.test(wf9b.steps?.[0]?.note ?? ''), `${wf9b.steps?.[0]?.status} | ${wf9b.steps?.[0]?.note ?? ''}`)
+  rmSync(dir9, { recursive: true, force: true })
+
   process.env.LRC_NO_DASHBOARD = '1'
   rmSync(dir6, { recursive: true, force: true })
 } finally {
