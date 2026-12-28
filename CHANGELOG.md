@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.6.3 - 2026-12-28
+
+问题（19:23）：最新 smoke 实际 **succeeded**（产出 `D:/工作/comfyui/_tmp/lora_verify/smoke.png`，s1 已标 done、下一步 s2），但面板顶部仍显示「工作流阻塞：步骤 s1 … 已失败 — PermissionError…」，看起来像最新任务又失败了。原因：`collectOverview` 的 `failedStep` / `blockedGate` / `orphans` 是**跨所有历史工作流**查找的，19:18 那次失败（`wf-my76n5zl-bq8g`）污染了最新工作流 `wf-my76pw5z-1pec` 的判定；`lastJob` 也只看全局最后一条 job（旧工作流失败时同样会误报）。另：能力未监听提示会列与当前工作流无关的能力。
+
+### 修复（`lib/dashboard.js`）
+
+- 活动工作流改为：运行中 job 所属 → 租约所属 → **最近更新的未完成工作流** → 最近的工作流。
+- `failedStep`、`blockedGate`、`orphans`、失败 job（`lastWfJob`）判定全部限定在**当前活动工作流**内；旧失败/残留工作流不再影响顶部 verdict 与步骤展示。
+- 能力未监听提示只列当前工作流待执行/运行/阻塞步骤还需要的能力。
+- （顶栏 `overflow: hidden` 导致旧长文案被裁切的问题随本次判定修正一并消失。）
+
+### 验证
+
+- `selftest` **98/98**（新增 2 项：旧失败工作流不污染新任务 → verdict=waiting 且指向当前工作流；旧工作流残留 running 步骤不把新任务误判为 stalled），`selfcheck 25/25`、`e2e-dsh 7/7`。
+
 ## 1.6.2 - 2026-12-28
 
 需求：在 dsh 客户端里主动用插件编排/调度任务时，要自动弹出「本地资源自动调度控制台」浏览器窗口；并且插件本身要有显式配置。

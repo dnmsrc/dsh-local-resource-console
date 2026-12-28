@@ -27,7 +27,7 @@
 ```powershell
 Set-Location "C:\path\to\dsh-local-resource-console"
 node test/selfcheck.mjs    # 期待末行 25/25 PASS
-node test/selftest.mjs     # 期待末行 96/96 PASS
+node test/selftest.mjs     # 期待末行 98/98 PASS
 node test/e2e-dsh.mjs      # 期待末行 7/7 PASS
 ```
 
@@ -95,7 +95,7 @@ Test-Path "$env:DSH_HOME\data\dsh-local-resource-console"
 
 ### 汇报格式（发给用户）
 
-- 沙盒结果：`selfcheck __/25`、`selftest __/96`、`e2e __/7`（附末行原文）
+- 沙盒结果：`selfcheck __/25`、`selftest __/98`、`e2e __/7`（附末行原文）
 - 安装结果：`bundles` 是否含 `dsh-local-resource-console`（一次）、`--dump-config` 是否出现 `# == dsh-local-resource-console`
 - 配置结果：`cordis.patch.yml` 最终是哪种（替换 `[]` / 追加）与 `declaredCapabilities` 内容
 - 备份路径：`cordis.patch.yml.bak-lrc-20261228`、`package.json.bak-lrc-20261228`
@@ -112,4 +112,4 @@ Test-Path "$env:DSH_HOME\data\dsh-local-resource-console"
 ## 备注（给用户，不用发给 AI）
 
 - 需要改装 desktop 时，把文中 `headless` 全部换成 `desktop`，并提醒用户重启桌面端；`desktop` 的 `cordis.patch.yml` 很长，**只能追加**条目，绝不能整份替换。
-- 本文件与 `README.md` 的「安装」「测试」两节一致；测试命令均已在本机实测通过（25/25、96/96、7/7，v1.6.2）。
+- 本文件与 `README.md` 的「安装」「测试」两节一致；测试命令均已在本机实测通过（25/25、98/98、7/7，v1.6.3）。

@@ -397,6 +397,40 @@ try {
   const ovRun = await collectOverview({ state: { leases: {}, waiters: [], sessions: {}, workflows: {}, jobs: { j1: { id: 'j1', status: 'running', stage: 'running', stepId: 's1', capability: 'lora_training', createdAt: new Date().toISOString() } } }, registry: { capabilities: {} }, capabilityList: () => [] }, {})
   check('概览判定：有运行中委托 → verdict=running 且含阶段说明', ovRun.verdict === 'running' && /正在执行|进行中/.test(ovRun.headline), ovRun.headline)
 
+  // 1.6.3：旧失败/残留工作流不应污染新任务的状态（活动工作流按“最新未完成”选，失败/残留只看当前活动工作流）
+  const nowIso15 = new Date().toISOString()
+  const oldIso15 = new Date(Date.now() - 3600 * 1000).toISOString()
+  const curWf15 = { id: 'cur', goal: '当前任务', status: 'ready', updatedAt: nowIso15, nextStepId: 's2', gate: { required: true, status: 'passed', done: 1, total: 1 },
+    steps: [{ id: 's1', title: '冒烟', capability: 'lora_training', phase: 'smoke', status: 'done' }, { id: 's2', title: '对照', capability: 'lora_training', phase: 'main', status: 'pending' }] }
+  const ovMulti = await collectOverview({
+    state: {
+      leases: {}, waiters: [], sessions: {},
+      workflows: {
+        old: { id: 'old', goal: '旧任务', status: 'blocked', updatedAt: oldIso15, nextStepId: null, gate: { required: true, status: 'blocked', done: 0, total: 1 },
+          steps: [{ id: 's1', title: '旧 smoke', capability: 'lora_training', phase: 'smoke', status: 'failed', note: 'runCommand 退出码 1 — old error' }] },
+        cur: curWf15,
+      },
+      jobs: {
+        jold: { id: 'jold', workflowId: 'old', stepId: 's1', capability: 'lora_training', status: 'failed', exitCode: 1, error: 'old fail', createdAt: oldIso15, finishedAt: oldIso15 },
+        jcur: { id: 'jcur', workflowId: 'cur', stepId: 's1', capability: 'lora_training', status: 'succeeded', exitCode: 0, createdAt: nowIso15, finishedAt: nowIso15 },
+      },
+    },
+    registry: { capabilities: {} }, capabilityList: () => [], _sampleResources: async () => null,
+  }, {})
+  check('旧失败工作流不污染新任务：verdict=waiting 且指向当前工作流', ovMulti.verdict === 'waiting' && ovMulti.activeWorkflowId === 'cur' && /等待继续/.test(ovMulti.headline), `${ovMulti.verdict} | ${ovMulti.headline} | ${ovMulti.activeWorkflowId}`)
+  const ovOrphan = await collectOverview({
+    state: {
+      leases: {}, waiters: [], sessions: {},
+      workflows: {
+        old2: { id: 'old2', goal: '旧残留', status: 'ready', nextStepId: 's1', updatedAt: oldIso15, steps: [{ id: 's1', title: '旧残留步骤', capability: 'lora_training', status: 'running' }] },
+        cur: curWf15,
+      },
+      jobs: {},
+    },
+    registry: { capabilities: {} }, capabilityList: () => [], _sampleResources: async () => null,
+  }, {})
+  check('旧工作流残留 running 步骤不会把新任务误判为 stalled', ovOrphan.verdict === 'waiting' && ovOrphan.activeWorkflowId === 'cur', `${ovOrphan.verdict} | ${ovOrphan.activeWorkflowId}`)
+
   // 真实起一个面板（随机端口、不自动打开浏览器）
   delete process.env.LRC_NO_DASHBOARD
   const dir6 = mkdtempSync(join(tmpdir(), 'lrc-selftest6-'))
