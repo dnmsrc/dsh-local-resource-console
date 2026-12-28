@@ -49,7 +49,7 @@
 6. **（可选）自测**：零依赖，不占 GPU、不碰真实引擎：
    ```bat
    node test\selfcheck.mjs    :: 25/25
-   node test\selftest.mjs     :: 99/99
+   node test\selftest.mjs     :: 112/112
    node test\e2e-dsh.mjs      :: 7/7（真实 dsh + 独立 DSH_HOME 沙箱 + mock LLM）
    ```
 
@@ -69,6 +69,7 @@
 | 冲突任务完成后恢复并继续 | `lrc_release` 把租约授予等待者并通过 `agent.steer()` 注入恢复消息唤醒；`lrc_resume_session` 可手动兜底 |
 | 动态编排 + 动态调整可执行工作流（**不做固定模板**） | `lrc_plan_workflow { goal, steps }`：会话侧 AI 按用户需求与已登记能力提交步骤（`phase: smoke` 最小量 + `main` 正式）；`lrc_update_workflow` 标记后重算下一步/阻塞/闸门 |
 | 对暂不可行的部分标明边界 | 未声明能力 / 已声明但未探测到应用 / 步骤失败 / 依赖阻塞 → `boundaries` 与每步 `boundary` |
+| **1.7.0**（审计运行日志后修复）：面板对直接捕获输出的训练（`runCwd` 无 `logs/`）不显示进度；最新工作流完成后被历史失败工作流误报“上次失败”；失败备注是 tqdm/命令清单残片导致分类 unknown；宿主异常退出后 running job/租约永久残留；重复委托可启动两次训练 | 进度解析回退读 `<dataDir>/jobs/<jobId>.run.log`（进度条/ETA/loss/日志新鲜度）；无活动 job/租约时按“最近更新工作流”判定，最新 completed → `done`；`extractFailureCause` 提取真实异常行 + 新分类 `config`/`checkpoint_mismatch`/`interrupted`（job 存 `rootCause/failureKind/advice`）；启动自愈把已退出进程遗留 job 标 failed/interrupted 并释放租约、孤儿 running 步骤标 failed（保留原 `updatedAt`）；同一工作流已有活动 job 时 `already_running` 拒绝重复委托；`/api/ping` `startedAt` 固定；旧版本面板不复用；日志轮询只读末尾字节 |
 | **1.6.5**：“现在正在做什么”日志框最新进度在底部，需向下滚动才看得到 | 日志框改为**最新在上**（倒序、统一换行、去空行；刷新时滚动回顶部即当前进度）；meta 标注“最新在上”；运行中/失败/成功三种日志都生效 |
 | **1.6.4**：端口被旧实例占着时默认顺延到 8791/8792 并弹新窗口（页面可能因旧实例退出而打不开）；测试/预览脚本在无守卫时也可能弹出随机端口 | 目标端口已有本插件面板时**默认复用**（`reuseExisting` 默认改为 true，不再漂移端口/开新窗）；`selftest`/`e2e-dsh` 全局设置 `LRC_NO_BROWSER_OPEN=1`，任何测试都不会再拉系统浏览器 |
 | **1.6.3**：旧失败/残留工作流把最新任务的面板判定带偏（显示“工作流阻塞/上次失败”，实际新任务正常） | 概览判定只针对当前活动工作流（运行中 job/租约所属 → 最近更新的未完成工作流）：`failedStep`/`blockedGate`/`orphans`/`lastJob` 判定均限定在该工作流内；能力未监听提示只列当前工作流还需用到的能力 |
@@ -112,7 +113,7 @@ dsh plugin --profile desktop add .
 ```
 
 - **更新**：`git pull` → 重启 dsh（link 安装，重启加载新代码）→ `curl http://127.0.0.1:8790/api/ping` 核对 `version`。
-- **发版流程**：改版本号与 CHANGELOG → `node test/selfcheck.mjs` 25/25、`node test/selftest.mjs` 99/99、`node test/e2e-dsh.mjs` 7/7 → `git add -A && git commit && git tag vX.Y.Z` → `git push --follow-tags`。
+- **发版流程**：改版本号与 CHANGELOG → `node test/selfcheck.mjs` 25/25、`node test/selftest.mjs` 112/112、`node test/e2e-dsh.mjs` 7/7 → `git add -A && git commit && git tag vX.Y.Z` → `git push --follow-tags`。
 - 版本以 git tag 标记（`git tag -l`）；`test-home/`、`node_modules/` 已在 `.gitignore`（其中含指向本机 `~/.dsh` 的目录联接，切勿入库）。
 
 ### 方式 B：不安装，临时用 `--patch`
@@ -283,7 +284,7 @@ lrc_plan_workflow {
 1. 调用 `lrc_delegate { workflowId }` → 立即返回 `accepted` + `jobId`，提示"本轮回复后结束，不要再调工具"；
 2. **等 Agent 真正空闲才动手**（1.6.0）：插件监听 `agent/status`（`idle` 即本轮与排队轮次都结束、没有在途模型请求）与 `session/event` 的 `turn/end`；`delegate.fallbackMs`（默认 3s）到点后若 Agent 仍 `running`（模型还在生成最终回复），不会停模型，而是每 `busyPollMs`（默认 1s）复查 `agent.status`，直到 `idle`（或超过 `maxBusyWaitSec` 默认 180s 强制放行）。开始后：
    停同组仍在运行的能力（`stopCommand`）→ 等端口关闭 → 授租约 → 跑步骤 `runCommand`（或 `smokeCommand`）→ 释放 → `startCommand` 重启被停能力并等就绪 → `agent.steer` 注入「委托任务已结束」恢复消息；
-3. 唤醒消息带 jobId / 退出码 / 日志路径（`<dataDir>/jobs/<jobId>.run.log`）/ stops / restarts，并提示：smoke 步骤核对后 `lrc_update_workflow done` 解锁 main，main 完成后 `lrc_update_workflow` + `lrc_release`。
+3. 唤醒消息带 jobId / 退出码 / 日志路径（`<dataDir>/jobs/<jobId>.run.log`）/ stops / restarts，并提示：smoke 步骤核对后 `lrc_update_workflow done` 解锁 main，main 完成后 `lrc_update_workflow`（租约已随任务结束自动释放，无需再 `lrc_release`）。
    - **会话标识**：`lrc_*` 的 `sessionId` 由宿主解析（`exec.agent.id`，忽略 `"current"`/`"unknown"` 之类占位符；显式传入的 `sessionId` 只有在真实在线时才采用）。
    - **失败自愈**：委托 job 失败时自动把步骤标 `failed`（note 写「退出码 + 日志末行」）并阻塞下游，不再残留 `running`；重试用 `lrc_update_workflow { status: "pending" }`。
 4. 边界：只执行声明里的 `runCommand`/`stopCommand`/`startCommand`（**不执行模型随口给的 shell**）；未配 `runCommand` → `no_run_command`；阻塞能力未配 `stopCommand` → `needs_stop_command`；无 `startCommand` 时不会自动恢复引擎（唤醒会失败并记录 `wakeOk=false`）；超时由各 `...TimeoutSec` 控制。
@@ -299,7 +300,7 @@ lrc_plan_workflow {
 5. **电脑资源**：内存、显存、GPU 利用率三条进度条；**本地应用**：各能力实时端口状态（运行中 / 未监听）。
 6. 判定文案：`running` 正常推进中、`waiting` 等待继续、`stalled` 可能中断了、`failed` 出错了、`blocked` 卡住了、`done` 全部完成、`idle` 空闲。
 
-**训练进度怎么来的（通用活动探测，只读）**：对运行中的委托任务，读取工作目录 `job.cwd` 下 `logs/` 的最新 `*.log` 尾部，解析 tqdm 进度行（`56/1000 [07:39<2:11:23, 8.35s/it, avr_loss=6.49]` → 当前/总步数、速度、ETA、loss），并从 `logs/progress.txt` 取当前阶段；同时记录日志多久前更新（>3 分钟会在提示里标「留意」）。目录不存在或格式不匹配时回退到 run.log 尾部，不影响其他能力。
+**训练进度怎么来的（通用活动探测，只读）**：对运行中的委托任务，读取工作目录 `job.cwd` 下 `logs/` 的最新 `*.log` 尾部，解析 tqdm 进度行（`56/1000 [07:39<2:11:23, 8.35s/it, avr_loss=6.49]` → 当前/总步数、速度、ETA、loss），并从 `logs/progress.txt` 取当前阶段；同时记录日志多久前更新（>3 分钟会在提示里标「留意」）。目录不存在或解析不到进度时回退读取插件捕获的 `<dataDir>/jobs/<jobId>.run.log` 尾部并解析 tqdm 行（1.7.0 起真正解析进进度条/ETA/loss；此前仅当 cwd/logs 存在才解析），同时按该日志 mtime 判断新鲜度。
 
 - 配置（`cordis.patch.yml` 已显式写出默认值）：`dashboard.enabled: 'auto'`（默认，按需）| `true`（常开）| `false`（禁用，`lrc_open_dashboard` 也返回「已禁用」）；`dashboard.autoOpen: false` 不自动弹浏览器（只起服务）；`dashboard.port` 改首选端口；`dashboard.reuseExisting` 默认 **true**：目标端口已有本插件面板则复用（不再顺延端口/重复弹窗；多 dsh 进程要各自状态时才设 false）；`dashboard.activeWindowMin` 活跃窗口（默认 30 分钟）。面板启动后到 dsh 退出前一直保留（不因任务结束自动关）。
 - **什么时候会主动弹出浏览器（1.6.2）**：每个 dsh 进程内第一次开始编排/调度任务时弹一次（`lrc_plan_workflow` / `lrc_acquire` / `lrc_delegate` / `lrc_update_workflow` 等状态变化且任务活跃）；此前用 `lrc_open_dashboard{open:false}` 静默起过面板也会在此时补弹；同一进程不重复弹。无头/测试环境可设 `LRC_NO_BROWSER_OPEN=1` 禁止拉浏览器。
@@ -328,7 +329,7 @@ lrc_plan_workflow {
 ```bat
 cd C:\path\to\dsh-local-resource-console
 node test/selfcheck.mjs     :: 结构自检（文件、manifest、导出）
-node test/selftest.mjs      :: mock 宿主全流程单测（99 项：声明/探测/登记、工作流与边界、互斥、挂起/唤醒、动态调整；1.1.0 运行态审计、资源预检、释放复检、失败分类、status 漂移；1.2.0 delegate 闭环、动态编排、smoke 闸门；1.2.1 delegate dryRun 预演、命令静态校验、残留 running 步骤提示、status 等待队列行修复；1.3.0 状态面板；1.3.1 liveTail/实时端口；1.4.0 训练进度解析；1.4.1 仅 startup 注入/旧会话不打扰、离线 prober 隔离；1.5.0 面板按需启动；1.6.0 等 Agent idle 再停模型、sessionId 占位符纠正、委托失败自动标 failed；1.6.1 启动不自动开面板、陈旧工作流不算活动；1.6.2 任务开始时主动弹浏览器、静默启动后补弹且不重复；1.6.3 概览只按当前活动工作流判定、旧失败/残留不污染；1.6.4 端口已有面板默认复用、测试全程禁弹浏览器）
+node test/selftest.mjs      :: mock 宿主全流程单测（112 项：声明/探测/登记、工作流与边界、互斥、挂起/唤醒、动态调整；1.1.0 运行态审计、资源预检、释放复检、失败分类、status 漂移；1.2.0 delegate 闭环、动态编排、smoke 闸门；1.2.1 delegate dryRun 预演、命令静态校验、残留 running 步骤提示、status 等待队列行修复；1.3.0 状态面板；1.3.1 liveTail/实时端口；1.4.0 训练进度解析；1.4.1 仅 startup 注入/旧会话不打扰、离线 prober 隔离；1.5.0 面板按需启动；1.6.0 等 Agent idle 再停模型、sessionId 占位符纠正、委托失败自动标 failed；1.6.1 启动不自动开面板、陈旧工作流不算活动；1.6.2 任务开始时主动弹浏览器、静默启动后补弹且不重复；1.6.3 概览只按当前活动工作流判定、旧失败/残留不污染；1.6.4 端口已有面板默认复用、测试全程禁弹浏览器；1.7.0 根因提取与新分类、run.log 进度回退、完成态判定、ping startedAt、重复委托拒绝、失败根因写回、启动自愈、跨版本不复用）
 node test/e2e-dsh.mjs       :: 真实 dsh + 独立 DSH_HOME 沙箱 + mock LLM（不占 GPU、不碰 ~/.dsh）
 node test/mock-llm.mjs 8791 :: 只起 mock LLM 供手工调试
 ```
@@ -339,7 +340,7 @@ node test/mock-llm.mjs 8791 :: 只起 mock LLM 供手工调试
 3. 以 `DSH_HOME=test-home` 运行 `dsh --profile headless --patch test/e2e-mock.patch.yml "请查询本地资源调度台状态并汇报"`；
 4. 断言：会话 exit 0、输出 `MOCK_FINAL: 已调用 lrc_status 并收到结果`、日志无加载/重复注册告警、`test-home/data/.../registry.json` 已由初始化探测写入 `local_llm` 与 `comfyui` 的应用位置。
 
-> 实测结果（1.6.5，2026-12-28）：selfcheck **25/25**；selftest **99/99**；e2e-dsh **7/7**（恢复到 `D:/model/Strata-0.2.23` + 端口 1234 健康检查；`comfyui` 找到 `D:/Program Files (x86)/comfyui/main.py`）。
+> 实测结果（1.7.0，2026-12-29）：selfcheck **25/25**；selftest **112/112**；e2e-dsh **7/7**（恢复到 `D:/model/Strata-0.2.23` + 端口 1234 健康检查；`comfyui` 找到 `D:/Program Files (x86)/comfyui/main.py`）。
 
 ## 边界与已知限制（如实）
 
@@ -371,7 +372,7 @@ dsh-local-resource-console/
     AI_INSTALL_AUTOMATION.md  给另一个 AI 的「沙盒验证 → 安装 → 核对」任务正文
   test/
     selfcheck.mjs       结构自检
-    selftest.mjs        mock 宿主全流程自测（99 项）
+    selftest.mjs        mock 宿主全流程自测（112 项）
     dashboard-preview.mjs  用真实 state 副本起预览面板（不修改源数据）
     e2e-dsh.mjs         真实 dsh + 独立 DSH_HOME + mock LLM 端到端
     mock-llm.mjs        OpenAI 兼容 mock LLM（可独立运行）

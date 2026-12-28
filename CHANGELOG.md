@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.7.0 - 2026-12-29
+
+完整审计插件运行日志（state.json / jobs/*.log / dashboard.json / 40+ 历史任务日志）后修复的问题（训练期间线上代码仍在 1.6.1 内存中运行，本版本在下次重启 dsh 后加载）。
+
+### 修复（`lib/dashboard.js`、`lib/workflow.js`、`lib/engine.js`、`lib/tools.js`）
+
+- **面板看不到直接捕获输出的训练进度**：`readJobActivity` 原先只读 `job.cwd/logs/`；Krea2 训练的 `runCwd` 是 `musubi-tuner/`（无 `logs/`），`/api/overview` 一直返回 `progress.kind=step`、无进度/ETA/loss/日志新鲜度。新增回退：读 `<dataDir>/jobs/<jobId>.run.log` 尾部并解析 tqdm 行（实测真实日志解析为 `984/1036（95%）· 16.94 秒/步 · loss 0.0706 · 预计 00:55 完成`）。`cwd/logs` 存在但无进度时也会比较回退日志。
+- **完成瞬间误报“上次执行失败”**：`collectOverview` 无运行中 job/租约时回落 `unfinished[0]`，最新工作流标 completed 后会落到历史 blocked 工作流并显示旧的 failed job；且 `done` 分支要求“所有历史工作流都完成”，实际不可达。改为优先运行中 job → 租约 → **最近更新的工作流（无论完成与否）**；最近工作流 completed → `verdict=done`（并提示另有 N 个历史未完成工作流）。
+- **自动标 failed 的备注是残片**：旧实现取 `job.tail` 最后一行（600 字符内），tqdm 的 `\r` 长行 / `CalledProcessError` 命令清单会把真实异常挤掉 → `failureKind=unknown`。新增 `extractFailureCause()`：跳过进度条/Traceback 边框/包装层 `CalledProcessError`，提取真实异常行；子进程 tail 缓冲 1.6KB → 8KB。
+- **失败分类扩展**：`classifyFailure` 新增 `config`（缺 `--sdpa`/`--task` 等必选参数）、`checkpoint_mismatch`（权重与加载器不匹配，如 fp8 TE vs bf16）、`interrupted`（会话/进程中断残留）；job 记录 `rootCause/failureKind/advice`，唤醒文本带失败原因与建议，步骤边界同步。
+- **启动自愈（1.7.0）**：宿主异常退出后遗留的 `queued/running` job（新 job 记录 `ownerPid`，下次启动发现进程已不存在）→ 标 `failed/interrupted`、释放其租约、步骤标 failed；历史遗留的孤儿 `running` 步骤（无租约、无活动 job）→ 标 failed/interrupted，且**保留原 `updatedAt`** 不冒充最新活动（真实 state 副本验证：旧僵尸工作流被收敛，正在跑的 Krea2 job/租约 s6 原样保留）。
+- **重复委托防护**：同一工作流已有排队/运行中 job 时 `lrc_delegate` 返回 `already_running` 并带 `jobId/stepId`，避免同一训练被启动两次。
+- **`/api/ping` 的 `startedAt` 每次返回当前时间**：改为进程真实启动时间（与 `dashboard.json` 一致）。
+- **复用面板不校验版本**：目标端口是旧版本面板时不再复用，自动另起端口（同版本仍按 1.6.4 复用）。
+- **日志轮询效率**：`readLiveLogTail` / 活动日志解析改为 `openSync+fstat+readSync` 只读末尾 6–16KB，不再每 1.5s `readFileSync` 整个日志；前端实时日志不再重复拼接 `lastLine`。
+
+### 验证
+
+- `selftest` **112/112**（新增：根因提取/新分类、run.log 进度回退、完成态判定、ping startedAt、重复委托拒绝、失败根因写回、启动自愈两份、跨版本不复用）、`selfcheck 25/25`、`e2e-dsh 7/7`；用真实 state/日志副本只读验证进度解析与自愈，不触碰运行中的训练。
+- 训练仍在运行时 dsh 进程内存为旧版（1.6.1）；**不要中途重启 dsh**，等训练完成并唤醒会话后再重启加载 1.7.0。
+
 ## 1.6.5 - 2026-12-28
 
 用户反馈：面板「现在正在做什么」里的训练日志是**最新的在最下面**，浏览器每次刷新滚回顶部，看到的是旧进度。

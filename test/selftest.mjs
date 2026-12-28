@@ -2,7 +2,10 @@
 import { mkdtempSync, mkdirSync, rmSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import http from 'node:http'
+import { spawnSync } from 'node:child_process'
 import { apply } from '../lib/index.js'
+import { classifyFailure, extractFailureCause } from '../lib/workflow.js'
 
 // 单测默认不启动状态面板/不弹浏览器（第 15 段单独测面板）；全程禁止真的拉起系统浏览器
 process.env.LRC_NO_DASHBOARD = '1'
@@ -236,6 +239,13 @@ try {
   await T3.get('lrc_update_workflow').execute({ workflowId: wf4.data.workflowId, stepId: 's1', status: 'pending' }, { agent: { id: 'sess-X' } })
   const f3 = await T3.get('lrc_update_workflow').execute({ workflowId: wf4.data.workflowId, stepId: 's1', status: 'failed', note: 'Connection error: AggregateError (ECONNREFUSED)' }, { agent: { id: 'sess-X' } })
   check('失败自动分类 connection 并提示会话断线', f3.data.failureKind === 'connection' && /断线|本地模型/.test(f3.data.boundaries.join(';')), f3.data.failureKind)
+  // 1.7.0：根因提取与新增失败类别
+  const fCause1 = extractFailureCause("steps:  1%|▏ | 1/100 [00:01<01:39, 1.00s/it, avr_loss=0.5]\nTraceback (most recent call last):\n  File \"x.py\", line 1, in <module>\nValueError: either --sdpa, --flash-attn must be specified\nsubprocess.CalledProcessError: Command '['python.exe', 'krea2_train_network.py']' returned non-zero exit status 1")
+  check('根因提取跳过 CalledProcessError 命令清单，取真实异常行', fCause1 === 'ValueError: either --sdpa, --flash-attn must be specified', String(fCause1))
+  check('失败分类 config（缺必选参数）并给出建议', classifyFailure(`runCommand 退出码 1 — ${fCause1}`).kind === 'config' && /参数/.test(classifyFailure(fCause1).advice ?? ''), classifyFailure(fCause1).kind)
+  const fCause2 = extractFailureCause("RuntimeError: Qwen3-VL text encoder checkpoint did not match the model: missing=[], unexpected=['a', 'b']\n")
+  check('失败分类 checkpoint_mismatch（权重与加载器不匹配）', /checkpoint_mismatch/.test(classifyFailure(fCause2).kind) && Boolean(classifyFailure(fCause2).advice), `${classifyFailure(fCause2).kind} | ${String(fCause2).slice(0, 50)}`)
+  check('失败分类 interrupted（中断残留）', classifyFailure('上次会话中断残留：步骤停在 running').kind === 'interrupted', classifyFailure('中断残留').kind)
 
   // (f) status 实时刷新并提示“在线但未被租约持有”的漂移
   net[1234] = true
@@ -431,6 +441,26 @@ try {
     registry: { capabilities: {} }, capabilityList: () => [], _sampleResources: async () => null,
   }, {})
   check('旧工作流残留 running 步骤不会把新任务误判为 stalled', ovOrphan.verdict === 'waiting' && ovOrphan.activeWorkflowId === 'cur', `${ovOrphan.verdict} | ${ovOrphan.activeWorkflowId}`)
+  // 1.7.0：最新工作流完成后应为 done，不能回落到历史未完成/失败工作流
+  const nowDone15 = new Date().toISOString()
+  const oldDone15 = new Date(Date.now() - 7200 * 1000).toISOString()
+  const ovDone = await collectOverview({
+    state: {
+      leases: {}, waiters: [], sessions: {},
+      workflows: {
+        'wf-old-blocked': { id: 'wf-old-blocked', goal: '旧 Krea2 尝试', status: 'blocked', updatedAt: oldDone15, nextStepId: null, gate: { required: true, status: 'blocked', done: 2, total: 3 },
+          steps: [{ id: 's1', title: '旧 smoke', capability: 'lora_training', phase: 'smoke', status: 'failed', note: 'runCommand 退出码 1 — ValueError: either --sdpa must be specified' }] },
+        'wf-done': { id: 'wf-done', goal: 'Krea2 正式训练', status: 'completed', updatedAt: nowDone15, nextStepId: null, gate: { required: true, status: 'passed', done: 3, total: 3 },
+          steps: [{ id: 's6', title: '正式训练', capability: 'lora_training', phase: 'main', status: 'done' }] },
+      },
+      jobs: {
+        jold2: { id: 'jold2', workflowId: 'wf-old-blocked', stepId: 's1', capability: 'lora_training', status: 'failed', exitCode: 1, error: 'runCommand 退出码 1', createdAt: oldDone15, finishedAt: oldDone15 },
+        jdone: { id: 'jdone', workflowId: 'wf-done', stepId: 's6', capability: 'lora_training', status: 'succeeded', exitCode: 0, createdAt: nowDone15, finishedAt: nowDone15 },
+      },
+    },
+    registry: { capabilities: {} }, capabilityList: () => [], _sampleResources: async () => null,
+  }, {})
+  check('最新工作流完成后 verdict=done（不被历史失败工作流误报为 failed）', ovDone.verdict === 'done' && ovDone.activeWorkflowId === 'wf-done' && /已完成/.test(ovDone.headline), `${ovDone.verdict} | ${ovDone.headline} | ${ovDone.activeWorkflowId}`)
 
   // 真实起一个面板（随机端口、不自动打开浏览器）
   delete process.env.LRC_NO_DASHBOARD
@@ -449,6 +479,8 @@ try {
     check('/api/overview 返回可判定状态', ['running', 'waiting', 'stalled', 'failed', 'blocked', 'done', 'idle'].includes(ov.verdict) && typeof ov.headline === 'string', ov.verdict)
     const meta = JSON.parse(readFileSync(join(dir6, 'dashboard.json'), 'utf8'))
     check('dashboard.json 记录端口与 pid', meta.port === dash6.port && meta.pid === process.pid, `${meta.url}`)
+    const ping2 = await (await fetch(dash6.url + 'api/ping')).json()
+    check('/api/ping 的 startedAt 是固定启动时间且与 dashboard.json 一致', ping.startedAt === meta.startedAt && ping2.startedAt === ping.startedAt, `${ping.startedAt} vs ${meta.startedAt}`)
     // 运行中委托：实时日志尾（liveTail）
     const jobsDir6 = join(dir6, 'jobs')
     mkdirSync(jobsDir6, { recursive: true })
@@ -468,6 +500,17 @@ try {
     check('运行中委托解析训练进度（progress: step/eta/loss）并写入 headline',
       ovAct.progress?.kind === 'training' && ovAct.progress?.current === 56 && ovAct.progress?.total === 1000 && ovAct.progress?.loss === 6.49 && /56\/1000/.test(ovAct.headline),
       `${ovAct.progress?.current}/${ovAct.progress?.total} | ${String(ovAct.headline).slice(0, 70)}`)
+    // 1.7.0：cwd 下没有 logs/（或解析不到进度）时回退解析插件捕获的 <dataDir>/jobs/<jobId>.run.log
+    writeFileSync(join(jobsDir6, 'job-runlog.run.log'), 'Trying to import sageattention\rLoading... 50%\rsteps:  93%|█████████▎| 970/1036 [4:34:07<18:40, 16.97s/it, avr_loss=0.0651]\rsteps:  94%|█████████▍| 971/1036 [4:34:24<18:23, 16.97s/it, avr_loss=0.0650]\r', 'utf8')
+    c6.state.jobs['job-runlog'] = { id: 'job-runlog', status: 'running', stage: 'running', stepId: 's6', capability: 'lora_training', workflowId: 'wf-x', createdAt: new Date().toISOString(), startedAt: new Date().toISOString(), cwd: join(dir6, 'no-logs-here') }
+    const ovRunlog = await collectOverview(c6, { version: 'test' })
+    const runlogJob = ovRunlog.jobs[ovRunlog.jobs.length - 1] ?? {}
+    check('cwd 无 logs/ 时回退解析 job run.log 的 tqdm 进度（进度条/ETA/loss/日志新鲜度）',
+      ovRunlog.progress?.kind === 'training' && ovRunlog.progress?.current === 971 && ovRunlog.progress?.total === 1036 &&
+      ovRunlog.progress?.logFile === 'job-runlog.run.log' && ovRunlog.progress?.loss === 0.065 && runlogJob.activity?.step?.current === 971 &&
+      (ovRunlog.hints ?? []).some((h) => /训练日志 \d+ 秒前刚更新/.test(h)),
+      `${ovRunlog.progress?.current}/${ovRunlog.progress?.total} ${ovRunlog.progress?.logFile} | ${String(ovRunlog.headline).slice(0, 80)}`)
+    delete c6.state.jobs['job-runlog']
   }
   await dash6?.close?.()
 
@@ -560,6 +603,8 @@ try {
   check('sessionId 占位符 current 被纠正为真实会话 id', rig9.ctx.__lrc.state.workflows[p9.data.workflowId]?.sessionId === 'sess-9', String(rig9.ctx.__lrc.state.workflows[p9.data.workflowId]?.sessionId))
   const d9 = await T9.get('lrc_delegate').execute({ workflowId: p9.data.workflowId }, { agent: { id: 'sess-9' } })
   const job9id = d9.data.jobId
+  const d9dup = await T9.get('lrc_delegate').execute({ workflowId: p9.data.workflowId }, { agent: { id: 'sess-9' } })
+  check('同一工作流已有排队/运行中委托任务时拒绝重复委托（already_running）', d9dup.data.status === 'already_running' && Boolean(d9dup.data.jobId), `${d9dup.data.status} | ${String(d9dup.text).slice(0, 60)}`)
   await tick(260) // 远超 fallbackMs(40ms)
   check('Agent running 时到点也不停模型（job 仍 queued、未执行 stop）', rig9.ctx.__lrc.state.jobs[job9id]?.status === 'queued' && !existsSync(stopMark9), `${rig9.ctx.__lrc.state.jobs[job9id]?.status} stop=${existsSync(stopMark9)}`)
   agent9.status = 'idle'
@@ -585,7 +630,57 @@ try {
   }
   const wf9b = rig9.ctx.__lrc.state.workflows[p9b.data.workflowId] ?? {}
   check('委托失败自动把步骤标 failed（不残留 running）并写明退出码', wf9b.steps?.[0]?.status === 'failed' && /退出码 3/.test(wf9b.steps?.[0]?.note ?? ''), `${wf9b.steps?.[0]?.status} | ${wf9b.steps?.[0]?.note ?? ''}`)
+  // 1.7.0：失败备注提取根因行（不是 tqdm/命令清单残片），并按完整日志分类 config
+  const failScript9 = "console.error('steps:  1%|  | 1/100 [00:01<01:39, 1.00s/it, avr_loss=0.5]'); console.error('Traceback (most recent call last):'); console.error('  File \\\"krea2_train_network.py\\\", line 614, in main'); console.error('ValueError: either --sdpa, --flash-attn, --flash3 must be specified'); console.error('subprocess.CalledProcessError: Command ' + JSON.stringify(Array(40).fill('--some-long-argument')).slice(1, -1) + ' returned non-zero exit status 1'); process.exit(1)"
+  const p9c = await T9.get('lrc_plan_workflow').execute({ goal: '失败根因提取', steps: [{ title: '缺参数失败', capability: 'lora_training', phase: 'smoke', runCommand: [process.execPath, '-e', failScript9] }] }, { agent: { id: 'sess-9' } })
+  const d9c = await T9.get('lrc_delegate').execute({ workflowId: p9c.data.workflowId, stepId: 's1' }, { agent: { id: 'sess-9' } })
+  const job9cId = d9c.data.jobId
+  const deadline9c = Date.now() + 8000
+  while (Date.now() < deadline9c) {
+    const st = rig9.ctx.__lrc.state.jobs[job9cId]?.status
+    if (st && st !== 'queued' && st !== 'running') break
+    await tick(100)
+  }
+  const job9c = rig9.ctx.__lrc.state.jobs[job9cId] ?? {}
+  const wf9c = rig9.ctx.__lrc.state.workflows[p9c.data.workflowId] ?? {}
+  const st9c = wf9c.steps?.[0] ?? {}
+  check('委托失败备注写入根因行（ValueError: …）而不是包装层命令清单', /ValueError: either --sdpa/.test(st9c.note ?? '') && !/some-long-argument/.test(st9c.note ?? '') && /ValueError: either --sdpa/.test(job9c.rootCause ?? ''), `note=${String(st9c.note ?? '').slice(0, 110)} | rootCause=${String(job9c.rootCause ?? '').slice(0, 60)}`)
+  check('委托失败按完整日志分类 config 并附建议（步骤与 job 一致）', st9c.failureKind === 'config' && job9c.failureKind === 'config' && /参数/.test(st9c.advice ?? '') && /失败原因：ValueError/.test(agent9.steered.at(-1)?.content?.[0]?.text ?? ''), `${st9c.failureKind}/${job9c.failureKind}`)
   rmSync(dir9, { recursive: true, force: true })
+
+  // ---------- 17b. 1.7.0：启动自愈（上次进程退出遗留的 running job / 孤儿 running 步骤） ----------
+  const dir9d = mkdtempSync(join(tmpdir(), 'lrc-selftest9d-'))
+  const dead = spawnSync(process.execPath, ['-e', '']) // 已退出的进程 pid
+  const deadPid = dead.pid || 4000000
+  const oldIso9d = new Date(Date.now() - 3600 * 1000).toISOString()
+  writeFileSync(join(dir9d, 'state.json'), JSON.stringify({
+    leases: { gpu: { capability: 'lora_training', sessionId: 'sess-old', workflowId: 'wf-crash', stepId: 's1', acquiredAt: oldIso9d, delegatedJobId: 'job-crash' } },
+    waiters: [], sessions: {},
+    workflows: {
+      'wf-crash': { id: 'wf-crash', goal: '崩溃遗留', status: 'ready', sessionId: 'sess-old', updatedAt: oldIso9d, nextStepId: 's1', steps: [{ id: 's1', title: '训练', capability: 'lora_training', phase: 'smoke', status: 'running' }] },
+      'wf-zombie': { id: 'wf-zombie', goal: '历史残留', status: 'ready', sessionId: 'current', updatedAt: oldIso9d, nextStepId: 's1', steps: [{ id: 's1', title: '残留步骤', capability: 'lora_training', phase: 'smoke', status: 'running' }] },
+    },
+    jobs: { 'job-crash': { id: 'job-crash', workflowId: 'wf-crash', stepId: 's1', capability: 'lora_training', status: 'running', createdAt: oldIso9d, startedAt: oldIso9d, ownerPid: deadPid } },
+  }), 'utf8')
+  const rig9d = makeCtx()
+  apply(rig9d.ctx, {
+    dataDir: dir9d, dashboard: { enabled: false },
+    declaredCapabilities: [{ id: 'lora_training', appPath: dir9d, runCommand: [process.execPath, '-e', '0'] }],
+    autoProbe: false, probeTimeoutMs: 30, __prober: prober9,
+    __resourcesProvider: async () => ({ totalRamMb: 65536, freeRamMb: 50000, gpuFreeMb: 12000 }),
+  })
+  await tick(80)
+  const st9d = rig9d.ctx.__lrc.state
+  const jobCrash = st9d.jobs['job-crash'] ?? {}
+  const stepCrash = st9d.workflows['wf-crash']?.steps?.[0] ?? {}
+  const stepZombie = st9d.workflows['wf-zombie']?.steps?.[0] ?? {}
+  check('启动自愈：已退出进程遗留的 running job 标 failed/interrupted 并释放其租约',
+    jobCrash.status === 'failed' && jobCrash.failureKind === 'interrupted' && /宿主进程已退出/.test(jobCrash.error ?? '') && !st9d.leases.gpu && stepCrash.status === 'failed' && stepCrash.failureKind === 'interrupted',
+    `${jobCrash.status}/${jobCrash.failureKind} lease=${Boolean(st9d.leases.gpu)} step=${stepCrash.status}/${stepCrash.failureKind}`)
+  check('启动自愈：孤儿 running 步骤标 failed/interrupted，且保留原 updatedAt（不冒充最新活动）',
+    stepZombie.status === 'failed' && stepZombie.failureKind === 'interrupted' && st9d.workflows['wf-zombie']?.updatedAt === oldIso9d && /中断残留/.test(stepZombie.note ?? ''),
+    `${stepZombie.status}/${stepZombie.failureKind} updatedAt=${st9d.workflows['wf-zombie']?.updatedAt}`)
+  rmSync(dir9d, { recursive: true, force: true })
 
   // ---------- 18. 1.6.2：状态面板在“开始编排/调度任务”时主动弹浏览器（含静默启动后补弹、不重复） ----------
   delete process.env.LRC_NO_DASHBOARD
@@ -642,6 +737,21 @@ try {
   apply(rig12b.ctx, { dataDir: dir12, declaredCapabilities: [], autoProbe: false, probeTimeoutMs: 40, dashboard: { port: port12, enabled: 'auto', autoOpen: false } })
   const od12 = await rig12b.tools.get('lrc_open_dashboard').execute({ open: false }, { agent: { id: 'sess-12' } })
   check('端口已有本插件面板时默认复用（不漂移到下一个端口）', Boolean(port12) && od12.data.ok === true && od12.data.reused === true && od12.data.port === port12, JSON.stringify({ reused: od12.data.reused, port: od12.data.port, expect: port12 }))
+  // 1.7.0：目标端口是旧版本面板（version 不一致）时不复用，另起端口
+  const oldSrv = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
+    res.end(JSON.stringify({ app: 'dsh-local-resource-console', version: '0.0.1-old', pid: 1, port: 0 }))
+  })
+  await new Promise((resolve) => oldSrv.listen(0, '127.0.0.1', resolve))
+  const oldPort12 = oldSrv.address().port
+  const dir12c = mkdtempSync(join(tmpdir(), 'lrc-selftest12c-'))
+  const rig12c = makeCtx()
+  apply(rig12c.ctx, { dataDir: dir12c, declaredCapabilities: [], autoProbe: false, probeTimeoutMs: 40, dashboard: { port: oldPort12, enabled: true, autoOpen: false, reuseExisting: true } })
+  const dc12c = await rig12c.ctx.__lrc.dashboardReady
+  check('目标端口是旧版本面板时不复用（版本不一致另起端口）', Boolean(dc12c?.url) && dc12c.port !== oldPort12 && dc12c.reused === false, `${dc12c?.port} vs old ${oldPort12}`)
+  await rig12c.ctx.__lrc.dashboard?.close?.()
+  await new Promise((resolve) => oldSrv.close(resolve))
+  rmSync(dir12c, { recursive: true, force: true })
   await rig12a.ctx.__lrc.dashboard?.close?.()
   rmSync(dir12, { recursive: true, force: true })
 
