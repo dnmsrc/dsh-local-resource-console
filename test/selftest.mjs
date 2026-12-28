@@ -448,7 +448,8 @@ try {
   await rig7.ctx.__lrc.dashboard?.close?.()
   rmSync(dir7, { recursive: true, force: true })
 
-  // 有活动任务（state.json 里有 running job）时 auto 模式自动启动
+  // 1.6.1：auto 模式启动时一律不启动面板（即使 state.json 里有历史 running job/未完成工作流）；
+  //        仅本进程内发生任务状态变化后才懒启动。残留/陈旧工作流不算活动。
   const dir8 = mkdtempSync(join(tmpdir(), 'lrc-selftest8-'))
   writeFileSync(join(dir8, 'state.json'), JSON.stringify({
     leases: {}, waiters: [], sessions: {},
@@ -457,10 +458,43 @@ try {
   }), 'utf8')
   const rig8 = makeCtx()
   apply(rig8.ctx, { dataDir: dir8, declaredCapabilities: [], autoProbe: false, probeTimeoutMs: 50, dashboard: { port: 0, autoOpen: false } })
-  const d8 = await rig8.ctx.__lrc.dashboardReady
-  check('auto 模式：已有活动任务时启动面板', Boolean(d8?.url) && rig8.ctx.__lrc.isActive() === true, d8?.url ?? 'null')
-  await d8?.close?.()
+  const d8boot = await rig8.ctx.__lrc.dashboardReady
+  check('auto 模式：启动 dsh 时不因历史活动任务自动启动面板', d8boot === null && rig8.ctx.__lrc.dashboard === null && rig8.ctx.__lrc.isActive() === true, `boot=${d8boot} active=${rig8.ctx.__lrc.isActive()}`)
+  rig8.ctx.__lrc._saveState() // 模拟本进程内任务状态变化（plan/acquire/delegate/update）
+  for (let i = 0; i < 30 && !rig8.ctx.__lrc.dashboard?.url; i++) await tick(50)
+  check('auto 模式：本进程发生状态变化后懒启动面板', Boolean(rig8.ctx.__lrc.dashboard?.url), rig8.ctx.__lrc.dashboard?.url ?? 'null')
+  await rig8.ctx.__lrc.dashboard?.close?.()
   rmSync(dir8, { recursive: true, force: true })
+
+  // 陈旧/残留工作流（18:49 失败遗留那种）：s1 停在 running 无 job/租约、updatedAt 2 小时前 → 不算活动、不启动
+  const dir8b = mkdtempSync(join(tmpdir(), 'lrc-selftest8b-'))
+  const oldIso = new Date(Date.now() - 2 * 3600 * 1000).toISOString()
+  writeFileSync(join(dir8b, 'state.json'), JSON.stringify({
+    leases: {}, waiters: [], sessions: {},
+    workflows: { 'wf-old': { id: 'wf-old', goal: '旧失败任务', status: 'ready', nextStepId: 's1', updatedAt: oldIso, createdAt: oldIso,
+      steps: [{ id: 's1', title: '旧 smoke', capability: 'lora_training', phase: 'smoke', status: 'running' }, { id: 's2', title: '旧正式', capability: 'lora_training', phase: 'main', status: 'pending' }] } },
+    jobs: { 'job-old': { id: 'job-old', status: 'failed', exitCode: 1, stepId: 's1', capability: 'lora_training', createdAt: oldIso } },
+  }), 'utf8')
+  const rig8b = makeCtx()
+  apply(rig8b.ctx, { dataDir: dir8b, declaredCapabilities: [], autoProbe: false, probeTimeoutMs: 50, dashboard: { port: 0, autoOpen: false } })
+  await rig8b.ctx.__lrc.dashboardReady
+  const active8b = rig8b.ctx.__lrc.isActive()
+  rig8b.ctx.__lrc._saveState()
+  await tick(180)
+  check('残留/陈旧工作流不算活动：保存状态也不启动面板', active8b === false && rig8b.ctx.__lrc.dashboard === null, `active=${active8b} dash=${rig8b.ctx.__lrc.dashboard}`)
+
+  // 近期新编排的 ready 工作流（下一步 pending）算活动
+  writeFileSync(join(dir8b, 'state.json'), JSON.stringify({
+    leases: {}, waiters: [], sessions: {},
+    workflows: { 'wf-new': { id: 'wf-new', goal: '新任务', status: 'ready', nextStepId: 's1', updatedAt: new Date().toISOString(), createdAt: new Date().toISOString(),
+      steps: [{ id: 's1', title: '新 smoke', capability: 'lora_training', phase: 'smoke', status: 'pending' }] } },
+    jobs: {},
+  }), 'utf8')
+  const rig8c = makeCtx()
+  apply(rig8c.ctx, { dataDir: dir8b, declaredCapabilities: [], autoProbe: false, probeTimeoutMs: 50, dashboard: { port: 0, autoOpen: false } })
+  await rig8c.ctx.__lrc.dashboardReady
+  check('近期 ready 工作流（下一步 pending）算活动', rig8c.ctx.__lrc.isActive() === true, String(rig8c.ctx.__lrc.isActive()))
+  rmSync(dir8b, { recursive: true, force: true })
 
   // ---------- 17. 1.6.0：等 Agent 空闲再停模型（防 ECONNREFUSED）+ sessionId 占位符纠正 + 失败自动标步骤 ----------
   process.env.LRC_NO_DASHBOARD = '1' // 本段不测面板：避免自动起面板/弹浏览器

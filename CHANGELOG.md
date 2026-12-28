@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.6.1 - 2026-12-28
+
+用户反馈：重启 dsh 后（还没执行任何命令）状态面板又自动打开并弹了浏览器。原因：18:49 那次失败的 workflow `wf-my75n0un-al98`（s1 残留 `running`、s2/s3 `pending`）留在 `state.json` 里，`auto` 模式启动时调用 `isActive()` 把它当成“未完成工作流” → 启动面板。
+
+### 修复
+
+- `auto` 模式**启动时一律不启动面板**（`index.js`：仅 `enabled: true` 启动即起；`auto` 的 `dashboardReady=null`），不再依据历史 state 决定开机是否弹面板；只在**本进程内**发生状态变化（`onStateChange`）且 `isActive()` 为真时懒启动。
+- `isActive()` 收紧（`engine.js`）：运行/排队 job、租约、等待队列、挂起会话仍算活动；工作流只在 **`status === 'ready'` 且 `nextStepId` 指向 `status === 'pending'` 的步骤**、并且 `updatedAt` 在 `dashboard.activeWindowMin`（默认 30 分钟；0 = 不按时间过滤）内才算活动——残留在 `running` 却没有 job/租约的步骤、失败的 workflow、陈旧未完成工作流一律不算。
+
+### 验证
+
+- `selftest` **91/91**（新增/改写：启动时不因历史活动任务自动启动、状态变化后懒启动、陈旧/残留工作流不算活动且保存状态也不启动、近期 ready 工作流算活动），`selfcheck 25/25`、`e2e-dsh 7/7`。
+
 ## 1.6.0 - 2026-12-28
 
 真实故障（18:49，用户截图「本轮运行失败 Connection error.: AggregateError (ECONNREFUSED)」）：那边 AI 调 `lrc_delegate` 委托 smoke 出图，插件停掉 Strata 时本会话模型请求被打断 → 重试 5/5 失败、整轮中断；且 40 秒后 smoke 命令自身也失败（`ValueError: MiniMax-H3 generation requires --task`）。
