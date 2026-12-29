@@ -1031,7 +1031,8 @@ try {
   await dashD.close()
   rmSync(dirD, { recursive: true, force: true })
 
-  // 20e. 1.8.1：启动时已有 paused 任务 → auto 模式也启动面板（恢复按钮可达，不依赖会话 AI/本地模型在线）；空闲残留仍不启动
+  // 20e. 1.8.2：启动时已有 paused 任务 → auto 模式只静默起面板服务（不弹窗，可能在 dsh 里做别的事）；
+  //      概览 verdict=paused、恢复按钮可达；只有会话真正使用插件（调用 lrc_* 工具）时才弹出浏览器。
   process.env.LRC_NO_DASHBOARD = '1'
   process.env.LRC_NO_BROWSER_OPEN = '1'
   const dirE = mkdtempSync(join(tmpdir(), 'lrc-pausedboot-'))
@@ -1043,13 +1044,24 @@ try {
   }), 'utf8')
   delete process.env.LRC_NO_DASHBOARD
   const rigE = makeCtx()
-  apply(rigE.ctx, { dataDir: dirE, declaredCapabilities: [], autoProbe: false, probeTimeoutMs: 40, dashboard: { port: 0, enabled: 'auto', autoOpen: false } })
+  apply(rigE.ctx, { dataDir: dirE, declaredCapabilities: [], autoProbe: false, probeTimeoutMs: 40, dashboard: { port: 0, enabled: 'auto' } }) // autoOpen 默认 true
   const dashE = await rigE.ctx.__lrc.dashboardReady
-  await tick(60)
-  const ovE = await collectOverview(rigE.ctx.__lrc, { version: '1.8.1-test' })
-  check('1.8.1 启动时已有 paused 任务：auto 模式启动面板（可点恢复），概览 verdict=paused',
-    Boolean(dashE?.url) && ovE.verdict === 'paused' && ovE.controls?.canResume === true && ovE.controls?.pausedJobId === 'jobE',
-    `${dashE?.url ?? 'null'} | ${ovE.verdict} | canResume=${ovE.controls?.canResume}`)
+  await tick(700) // 超过 startDashboard 延迟开浏览器的 400/500ms，确认没有弹窗
+  check('1.8.2 启动时已有 paused 任务：静默起面板服务但不弹浏览器（不打扰 dsh 里的其它工作）',
+    Boolean(dashE?.url) && rigE.ctx.__lrc.dashboard === dashE && rigE.ctx.__lrc.browserOpens === 0,
+    `${dashE?.url ?? 'null'} | opens=${rigE.ctx.__lrc.browserOpens}`)
+  rigE.ctx.__lrc._saveState() // 模拟启动初始化/其它无关状态保存
+  await tick(120)
+  check('1.8.2 启动相关状态保存不会弹浏览器', rigE.ctx.__lrc.browserOpens === 0, `opens=${rigE.ctx.__lrc.browserOpens}`)
+  const ovE = await collectOverview(rigE.ctx.__lrc, { version: '1.8.2-test' })
+  check('1.8.2 paused 任务概览仍可恢复（verdict=paused/canResume）',
+    ovE.verdict === 'paused' && ovE.controls?.canResume === true && ovE.controls?.pausedJobId === 'jobE',
+    `${ovE.verdict} | canResume=${ovE.controls?.canResume}`)
+  const odE = await rigE.tools.get('lrc_open_dashboard').execute({ open: true }, { agent: { id: 'sess-E' } })
+  await tick(120)
+  check('1.8.2 会话真正需要插件（lrc_open_dashboard）时才弹出界面，且复用已静默启动的面板服务',
+    odE.data.ok === true && odE.data.port === dashE?.port && rigE.ctx.__lrc.browserOpens === 1,
+    `opens=${rigE.ctx.__lrc.browserOpens} port=${odE.data.port} expect=${dashE?.port}`)
   await dashE?.close?.()
   rmSync(dirE, { recursive: true, force: true })
   process.env.LRC_NO_DASHBOARD = '1'
