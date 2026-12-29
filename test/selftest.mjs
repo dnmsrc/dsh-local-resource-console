@@ -1139,6 +1139,27 @@ try {
     (() => { const c = classifyFailure('HTTP 400 prompt_outputs_failed_validation value_not_in_list clip_name'); return c.kind === 'config' && /可用列表|工作流参数/.test(c.advice ?? '') })(), '')
   rmSync(dirS, { recursive: true, force: true })
 
+  // ---------- 21b. 1.9.2：历史 paused 不盖过最新任务 + 步骤 job 已成功但未标 done 的提示 ----------
+  const now212 = new Date().toISOString()
+  const old212 = new Date(Date.now() - 3600 * 1000).toISOString()
+  const ovDoneStuck = await collectOverview({
+    state: {
+      leases: {}, waiters: [], sessions: {},
+      workflows: {
+        wfOld: { id: 'wfOld', goal: '旧暂停工作流', status: 'paused', updatedAt: old212, nextStepId: 's1', steps: [{ id: 's1', title: '旧步骤', capability: 'cap_x', phase: 'main', status: 'paused', feasible: true }] },
+        wfNew: { id: 'wfNew', goal: '最新工作流', status: 'ready', updatedAt: now212, nextStepId: 's2', steps: [{ id: 's2', title: '新步骤', capability: 'cap_x', phase: 'main', status: 'running', feasible: true }] },
+      },
+      jobs: {
+        jOld: { id: 'jOld', workflowId: 'wfOld', stepId: 's1', capability: 'cap_x', status: 'paused', createdAt: old212, pausedAt: old212 },
+        jNew: { id: 'jNew', workflowId: 'wfNew', stepId: 's2', capability: 'cap_x', status: 'succeeded', exitCode: 0, createdAt: now212, finishedAt: now212 },
+      },
+    },
+    registry: { capabilities: {} }, capabilityList: () => [], _orphanRunningSteps: () => [],
+  }, { version: '1.9.2-test' })
+  check('1.9.2 历史 paused 工作流不盖过最新任务；最新步骤 job 已 succeeded 仍 running → waiting 并提示标记 done',
+    ovDoneStuck.verdict === 'waiting' && ovDoneStuck.activeWorkflowId === 'wfNew' && ovDoneStuck.controls?.pausedJobId === null && /已成功结束/.test(ovDoneStuck.headline),
+    `${ovDoneStuck.verdict} | active=${ovDoneStuck.activeWorkflowId} | pausedJob=${ovDoneStuck.controls?.pausedJobId} | ${String(ovDoneStuck.headline).slice(0, 60)}`)
+
   // ---------- 22. 1.9.1：startCommand 启动守护进程后持有 stdio 管道不卡死 + 重启失败自动重试 ----------
   const dirG = mkdtempSync(join(tmpdir(), 'lrc-spawngrace-'))
   const rigG = makeCtx()

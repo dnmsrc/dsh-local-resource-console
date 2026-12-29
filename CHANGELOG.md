@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.9.2 - 2026-12-29
+
+- **面板概览修复（1.9.2）**：多个工作流并存时，历史工作流的旧 `paused` 任务会盖过最新工作流（例：最新 `wf-my8m437z` 的 s2 已由 `job-my8m56k4-aeq` 成功执行，但面板仍显示 1 小时前旧暂停任务并把「恢复任务」指向旧 job）。现在 `activeWorkflow` 不再优先取任意 paused 工作流，只有当前活动工作流本身有 paused 任务才显示暂停态；`controls.canResume/pausedJobId` 同步限定到该工作流。
+- **成功未标 done 的提示**：步骤仍为 `running`、但对应委托任务已 `succeeded`（常见于唤醒后会话模型请求失败，AI 没来得及标记）时，面板给出 `waiting`：`等待继续：步骤 sX「…」的委托任务已成功结束（job），但步骤仍为 running`，并提示调用 `lrc_status` / `lrc_update_workflow` 标 done 后继续下一步（或重试会话消息）。
+- 测试新增回归（149/149）：历史 paused 不盖过最新任务 + job 已 succeeded 未标 done 的判定。
+
+
 ## 1.9.1 - 2026-12-29
 
 修复真实事故（19:41）：任务 `job-my8m56k4-aeq`（dfaces_mining，exit 0 / 824s）成功结束，但恢复阶段重启 `local_llm`（Strata）返回 code=1、`start.local_llm.log` 为空、端口 1234 未开放；插件仍唤醒会话，会话模型请求 5 次 `ECONNREFUSED` 后整轮失败，工作流 s2 停在 running。
