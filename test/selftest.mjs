@@ -1173,6 +1173,11 @@ try {
   check('1.9.1 主进程退出后不因后台孙进程持有 stdio 管道而卡住（600ms 收尾退出）',
     rG.code === 0 && elapsedG >= 400 && elapsedG < 2000 && rG.stdioHeldByChild === true,
     `code=${rG.code} elapsed=${elapsedG}ms stdioHeld=${Boolean(rG.stdioHeldByChild)}`)
+  const tT0 = Date.now()
+  const rT = await rigG.ctx.__lrc._spawnStage([process.execPath, '-e', 'setInterval(function(){}, 1000)'], { timeoutSec: 0.4, logFile: join(dirG, 'timeout.log') })
+  check('1.9.3 超时强杀保留 timedOut=true 与明确超时错误（不再把被杀 exit code 当普通失败）',
+    rT.timedOut === true && /超时/.test(rT.error ?? '') && (Date.now() - tT0) < 4000,
+    `timedOut=${rT.timedOut} code=${rT.code} err=${String(rT.error ?? '').slice(0, 40)} elapsed=${Date.now() - tT0}`)
   rmSync(dirG, { recursive: true, force: true })
 
   const dirR2 = mkdtempSync(join(tmpdir(), 'lrc-restart-retry-'))

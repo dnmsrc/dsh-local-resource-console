@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.9.3 - 2026-12-29
+
+修复第二次真实事故（21:11）：`job-my8pqhal-gc2`（wf-my8m437z s3，出画廊 HTML）**exit 0 / 2.6s 成功**，但重启 `local_llm` 两次都报 `启动命令退出码 1`、`start.*.log` 为空、1234 未开放；每轮耗时约 6 分钟（两次尝试 × ~180s+180s），然后唤醒会话 → 模型请求 5 次 `ECONNREFUSED` 整轮失败。
+
+- **根因 1（启动命令本身）**：17:53 dsh 侧把 `start_strata.ps1` 改成 `Start-Process -WindowStyle Hidden -FilePath SC117-启动.bat`（bat 结尾有 `pause`）。在插件 Node 非交互子进程里，这个 `Start-Process` 对中文名 `.bat` 会一直阻塞不返回；插件于是等到 `startTimeoutSec` 180s 强杀，PowerShell 被杀后 exit code 被当成 1。
+- **根因 2（插件耗时/报错）**：超时被杀后 `exit` 事件把 `timedOut` 标记覆盖掉了，导致又白等 180s `readyTimeoutSec`，且警告显示“退出码 1”而不是“超时”。
+- **根因 3（环境）**：验证时发现旧 bot/`SC117-启动.bat` 留下的 `Strata-local/runtime` 残留状态会让新启动器在 `runtime.stop` 卡 120s；用 Strata 自带 `runtime cleanup --profile`/清除残留 runtime json 后恢复。
+- **修复**：
+  - `_spawnStage` 超时后保留 `timedOut:true` 与 `error:'命令执行超时（Ns）'`（含被杀 `exit`/`close` 分支），restore 阶段不再多等一轮 `readyTimeoutSec`，警告明确区分超时/退出码/端口未开放；新增回归（150/150）。
+  - 为本机新增并切换 profile `startCommand` → `C:/Users/QQ/.dsh/profiles/desktop/lrc_start_local_llm.ps1`：直接 `Start-Process` Strata 自带 `strata.py launch`（带 `STRATA_DATA_DIR/COMPONENTS_DIR` 环境变量，不走 `.bat`/`pause`）；已实测 `停 → 启动脚本 3.3s 返回 0 → 36s 就绪（端口 200）`，不再卡 180s。
+  - 保持通用：插件不内置任何产品启停逻辑；任何 `startCommand` 超时/失败会明确标记并可重试。
+- 当前状态：Strata 已用新方式恢复（1234 返回 200）；dsh 需重启加载 1.9.3 与新版 profile；`job-my8pqhal-gc2` 已成功，s3 仍 running 等待 AI 标记 done。
+
+
 ## 1.9.2 - 2026-12-29
 
 - **面板概览修复（1.9.2）**：多个工作流并存时，历史工作流的旧 `paused` 任务会盖过最新工作流（例：最新 `wf-my8m437z` 的 s2 已由 `job-my8m56k4-aeq` 成功执行，但面板仍显示 1 小时前旧暂停任务并把「恢复任务」指向旧 job）。现在 `activeWorkflow` 不再优先取任意 paused 工作流，只有当前活动工作流本身有 paused 任务才显示暂停态；`controls.canResume/pausedJobId` 同步限定到该工作流。
