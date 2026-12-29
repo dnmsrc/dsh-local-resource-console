@@ -54,6 +54,15 @@
         #   fallbackMs: 3000        # 调 lrc_delegate 后首次检查延迟
         #   busyPollMs: 1000        # Agent 仍 running 时的复查间隔
         #   maxBusyWaitSec: 180     # 最多等待空闲秒数，超时强制放行
+        # 1.8.0 暂停/恢复（面板「暂停任务/恢复任务」按钮或 lrc_pause_task / lrc_resume_task）：
+        #   · 暂停：记录 tqdm 进度与最新检查点 → 结束任务进程树 → 释放租约并保持显存/内存空闲（不重启被停的本地模型）
+        #   · 恢复：自动清理同组占用显存/内存的应用（有 stopCommand 用它，否则按声明端口结束进程树）→ 校验资源 →
+        #     从检查点续跑（musubi 权重用 --network_weights、state 用 --resume，并换算剩余 --max_train_steps）
+        # pause:
+        #   autoCheckpoint: true       # 给 musubi 训练命令自动追加 --save_every_n_steps/--save_last_n_steps（缺失时）
+        #   checkpointEverySteps: 20   # 自动保存检查点的步数间隔
+        #   checkpointKeep: 1          # 保留最近几个步级检查点（--save_last_n_steps）
+        #   waitSec: 30                # 暂停时等待任务进程退出的上限（秒）
         # 探测超时（毫秒）
         # 状态面板（本地资源自动调度控制台）：127.0.0.1:8790 只读仪表盘。
         # 1.6.2：以下为显式默认配置——

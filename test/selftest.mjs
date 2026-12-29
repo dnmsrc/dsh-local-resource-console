@@ -1,11 +1,13 @@
 /** 自测：mock 宿主 ctx，验证声明/探测/登记 → 工作流与边界 → 互斥租约 → 挂起与自动唤醒 → 动态调整。 */
-import { mkdtempSync, mkdirSync, rmSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, rmSync, existsSync, readFileSync, writeFileSync, utimesSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import http from 'node:http'
-import { spawnSync } from 'node:child_process'
+import netMod from 'node:net'
+import { spawn, spawnSync } from 'node:child_process'
 import { apply } from '../lib/index.js'
 import { classifyFailure, extractFailureCause } from '../lib/workflow.js'
+import { adjustInitialResumeCommand, augmentCheckpointArgs, buildResumePlan, commandText, discoverCheckpoint, parseLastProgress, readSafetensorsMeta } from '../lib/resume.js'
 
 // 单测默认不启动状态面板/不弹浏览器（第 15 段单独测面板）；全程禁止真的拉起系统浏览器
 process.env.LRC_NO_DASHBOARD = '1'
@@ -57,6 +59,42 @@ const OFFLINE_PROBER = {
   http: async () => ({ ok: false, status: 0 }),
 }
 
+function writeFakeCkpt(file, metadata = {}, { valid = true } = {}) {
+  const header = { __metadata__: metadata, w: { dtype: 'F32', shape: [1], data_offsets: [0, 4] } }
+  const hb = Buffer.from(JSON.stringify(header), 'utf8')
+  const len = Buffer.alloc(8)
+  len.writeBigUInt64LE(BigInt(hb.length), 0)
+  writeFileSync(file, Buffer.concat([len, hb, Buffer.alloc(valid ? 4 : 0)]))
+}
+
+function tcpProbe(port, timeoutMs = 350) {
+  return new Promise((resolve) => {
+    let done = false
+    const finish = (v) => { if (!done) { done = true; resolve(v) } }
+    try {
+      const s = netMod.connect({ host: '127.0.0.1', port }, () => { s.destroy(); finish(true) })
+      s.setTimeout(timeoutMs, () => { s.destroy(); finish(false) })
+      s.on('error', () => finish(false))
+    } catch { finish(false) }
+  })
+}
+
+async function waitFor(fn, timeoutMs = 8000, stepMs = 80) {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const v = await fn()
+    if (v) return v
+    if (Date.now() >= deadline) return v
+    await tick(stepMs)
+  }
+}
+
+function bashSyntaxOk(text) {
+  const r = spawnSync('bash', ['-n', '-c', text], { encoding: 'utf8', timeout: 5000 })
+  if (r.error?.code === 'ENOENT') return true
+  return r.status === 0
+}
+
 try {
   const config = {
     dataDir,
@@ -74,8 +112,8 @@ try {
   await tick(60)
 
   // ---------- 1. 注册与初始化 ----------
-  check('注册 11 个 lrc 工具', tools.size === 11, [...tools.keys()].join(','))
-  const requiredTools = ['lrc_declare_capabilities', 'lrc_status', 'lrc_open_dashboard', 'lrc_plan_workflow', 'lrc_acquire', 'lrc_validate_commands', 'lrc_delegate', 'lrc_release', 'lrc_update_workflow', 'lrc_suspend_session', 'lrc_resume_session']
+  check('注册 13 个 lrc 工具', tools.size === 13, [...tools.keys()].join(','))
+  const requiredTools = ['lrc_declare_capabilities', 'lrc_status', 'lrc_open_dashboard', 'lrc_plan_workflow', 'lrc_acquire', 'lrc_validate_commands', 'lrc_delegate', 'lrc_release', 'lrc_update_workflow', 'lrc_suspend_session', 'lrc_resume_session', 'lrc_pause_task', 'lrc_resume_task']
   check('工具名齐全', requiredTools.every((n) => tools.has(n)), requiredTools.filter((n) => !tools.has(n)).join(','))
   check('注册了系统提示节', sections.length === 1 && sections[0].name === 'local-resource-console:policy', sections[0]?.name ?? 'none')
   check('注册了 agent/created 钩子', (handlers.get('agent/created')?.length ?? 0) === 1)
@@ -754,6 +792,244 @@ try {
   rmSync(dir12c, { recursive: true, force: true })
   await rig12a.ctx.__lrc.dashboard?.close?.()
   rmSync(dir12, { recursive: true, force: true })
+
+  // ---------- 20. 1.8.0：暂停/恢复（保存进度与检查点、停止任务释放显存/内存、清理后断点续跑） ----------
+  process.env.LRC_NO_DASHBOARD = '1'
+  process.env.LRC_NO_BROWSER_OPEN = '1'
+
+  // 20a. resume.js：检查点发现 / 续训命令规划 / --resume 预算修正 / 检查点参数自动追加
+  const dirR = mkdtempSync(join(tmpdir(), 'lrc-resume-'))
+  const outR = join(dirR, 'out'); mkdirSync(outR, { recursive: true })
+  writeFakeCkpt(join(outR, 'demo-000004.safetensors'), { ss_steps: '120', ss_epoch: '4' })
+  writeFakeCkpt(join(outR, 'demo-000005.safetensors'), { ss_steps: '150', ss_epoch: '5' }, { valid: false }) // 半截文件应跳过
+  writeFakeCkpt(join(outR, 'demo-000002.safetensors'), { ss_steps: '60', ss_epoch: '2' })
+  const pastR = new Date(Date.now() - 3600 * 1000)
+  utimesSync(join(outR, 'demo-000002.safetensors'), pastR, pastR)
+  const cmdR = ['bash', '-lc', `export HF_HOME='D:/tmp/hf'; "$PY" -m accelerate.commands.launch --mixed_precision bf16 krea2_train_network.py --max_train_epochs 20 --save_every_n_epochs 2 --output_dir '${outR}' --output_name demo --seed 42`]
+  const dR = discoverCheckpoint({ command: cmdR, afterMs: Date.now() - 5000, baseSteps: 240, baseEpochs: 8 })
+  check('检查点发现：跳过半截/过期文件，按元数据算绝对步数（含恢复基准）与 stepsPerEpoch',
+    dR.kind === 'weights' && dR.steps === 360 && dR.epoch === 12 && dR.stepsPerEpoch === 30 && dR.totalSteps === 600 && /demo-000004\.safetensors$/.test(dR.path),
+    JSON.stringify({ kind: dR.kind, steps: dR.steps, epoch: dR.epoch, spe: dR.stepsPerEpoch, total: dR.totalSteps, name: dR.name }))
+  const stDirR = join(outR, 'demo-000006-state'); mkdirSync(stDirR, { recursive: true })
+  writeFakeCkpt(join(stDirR, 'model.safetensors'), {}); writeFileSync(join(stDirR, 'optimizer.bin'), 'y')
+  const dStateR = discoverCheckpoint({ command: cmdR, afterMs: Date.now() - 5000 })
+  check('检查点发现：state 目录（accelerate save_state）优先于旧权重，按 epoch 名换算步数',
+    dStateR.kind === 'state' && dStateR.steps === 180 && dStateR.path === stDirR,
+    JSON.stringify({ kind: dStateR.kind, steps: dStateR.steps, path: dStateR.path }))
+  const augR = augmentCheckpointArgs(cmdR, { everySteps: 20, keep: 1 })
+  const augTextR = commandText(augR.command)
+  check('自动追加可暂停的定期检查点参数（--save_every_n_steps 20 --save_last_n_steps 1，bash 语法有效）',
+    augR.added.includes('--save_every_n_steps') && /--save_every_n_steps 20/.test(augTextR) && /--save_last_n_steps 1/.test(augTextR) && bashSyntaxOk(augTextR),
+    augTextR.slice(-100))
+  const augAgain = augmentCheckpointArgs(augR.command, { everySteps: 20, keep: 1 })
+  const cmdH3R = ['python', 'minimax_h3_generate_video.py', '--task', 't2va', '--output_dir', outR]
+  const augH3 = augmentCheckpointArgs(cmdH3R, { everySteps: 20, keep: 1 })
+  check('已有 --save_every_n_steps 不重复追加；非训练命令（H3 生成）不改命令',
+    augAgain.added.length === 0 && augH3.added.length === 0 && commandText(augH3.command) === commandText(cmdH3R), `${augAgain.added.length}/${augH3.added.length}`)
+
+  const dirAdj = mkdtempSync(join(tmpdir(), 'lrc-resume-adj-'))
+  const outAdj = join(dirAdj, 'out'); mkdirSync(outAdj, { recursive: true })
+  const stateAdj = join(outAdj, 'foo-state'); mkdirSync(stateAdj, { recursive: true })
+  writeFakeCkpt(join(stateAdj, 'model.safetensors'), { ss_steps: '100', ss_epoch: '10' }); writeFileSync(join(stateAdj, 'optimizer.bin'), 'o')
+  const cmdAdj = ['bash', '-lc', `"$PY" -m accelerate.commands.launch krea2_train_network.py --max_train_epochs 20 --resume '${stateAdj}' --output_dir '${outAdj}' --output_name foo`]
+  const adjR = adjustInitialResumeCommand({ command: cmdAdj })
+  const adjTextR = commandText(adjR.command)
+  check('--resume 预算修正：state 已完成 100/200 步 → 改写为 --max_train_steps 100（musubi 不会自动跳过已完成步数）',
+    adjR.adjusted === true && adjR.progressBase === 100 && adjR.totalSteps === 200 && adjR.remainingSteps === 100 &&
+    /--max_train_steps 100/.test(adjTextR) && !/--max_train_epochs/.test(adjTextR) && /--resume /.test(adjTextR) && bashSyntaxOk(adjTextR),
+    adjTextR.slice(-150))
+  const planW = buildResumePlan({ command: cmdR, checkpoint: { kind: 'weights', path: join(outR, 'demo-000004.safetensors'), steps: 100, epoch: 5 }, totalSteps: 600 })
+  const planWText = commandText(planW.command)
+  check('恢复规划（weights）：--network_weights + 剩余 --max_train_steps，移除 --max_train_epochs/--resume',
+    planW.strategy === 'weights' && planW.progressBase === 100 && planW.remainingSteps === 500 &&
+    /--network_weights /.test(planWText) && /demo-000004\.safetensors/.test(planWText) && /--max_train_steps 500/.test(planWText) && !/--max_train_epochs/.test(planWText) && !/--resume /.test(planWText) && bashSyntaxOk(planWText),
+    planWText.slice(-180))
+  const planS = buildResumePlan({ command: cmdR, checkpoint: { kind: 'state', path: stDirR, steps: 180, epoch: 6 }, totalSteps: 600 })
+  const planSText = commandText(planS.command)
+  check('恢复规划（state）：--resume <stateDir> + 剩余 --max_train_steps',
+    planS.strategy === 'state' && planS.progressBase === 180 && planS.remainingSteps === 420 &&
+    /--resume /.test(planSText) && /--max_train_steps 420/.test(planSText) && !/--network_weights /.test(planSText) && bashSyntaxOk(planSText),
+    planSText.slice(-160))
+  const planRestart = buildResumePlan({ command: cmdH3R, checkpoint: { kind: 'none' }, totalSteps: null })
+  check('恢复规划（无检查点/非训练命令）：明确降级为从头重跑并说明', planRestart.strategy === 'restart' && /从该步骤开头重新执行|从头重跑/.test(planRestart.note), planRestart.note)
+  const planCustom = buildResumePlan({ command: cmdH3R, checkpoint: { kind: 'weights', path: 'C:/x/ck.safetensors', steps: 5 }, totalSteps: 10, overrideCommand: [process.execPath, 'resume.js', '--ck', '{checkpoint}', '--remain', '{remainingSteps}'] })
+  check('恢复规划（自定义 resumeCommand 模板）：{checkpoint}/{remainingSteps} 替换生效',
+    planCustom.strategy === 'custom' && planCustom.command.includes('C:/x/ck.safetensors') && planCustom.command.includes('5'), JSON.stringify(planCustom.command))
+  const parsedProgR = parseLastProgress('steps:  93%|██| 970/1036 [4:34:07<18:40, 16.97s/it, avr_loss=0.0651]')
+  check('parseLastProgress 解析 tqdm 进度（暂停快照用）', parsedProgR?.current === 970 && parsedProgR?.total === 1036 && parsedProgR?.loss === 0.0651 && parsedProgR?.secPerIt === 16.97, JSON.stringify(parsedProgR))
+  const badMeta = readSafetensorsMeta(join(outR, 'demo-000005.safetensors'))
+  check('readSafetensorsMeta：半截 safetensors 判为无效（暂停时不会把写了一半的检查点当可用）', Boolean(badMeta) && badMeta.valid === false, JSON.stringify(badMeta))
+  rmSync(dirR, { recursive: true, force: true }); rmSync(dirAdj, { recursive: true, force: true })
+
+  // 20b. 引擎暂停：长任务被进程树结束、进度/检查点记录、显存/内存释放（不重启被停的 local_llm）
+  const dirP = mkdtempSync(join(tmpdir(), 'lrc-pause-'))
+  const outP = join(dirP, 'out'); mkdirSync(outP, { recursive: true })
+  const strataUpP = join(dirP, 'strata.up')
+  writeFileSync(strataUpP, 'up')
+  const stopStrataP = [process.execPath, '-e', `try{require('fs').unlinkSync(${JSON.stringify(strataUpP)})}catch{}`]
+  const startStrataP = [process.execPath, '-e', `require('fs').writeFileSync(${JSON.stringify(strataUpP)},'up')`]
+  const proberP = {
+    exists: (p) => { try { return existsSync(p) } catch { return false } },
+    isDir: (p) => { try { return existsSync(p) } catch { return false } },
+    tcp: async (p) => (Number(p) === 1234 ? existsSync(strataUpP) : false),
+    http: async () => ({ ok: false, status: 0 }),
+  }
+  const longScriptP = "let n=0; setInterval(function(){ n++; process.stdout.write('steps: '+n+'/1000 [00:01<01:00, 1.50s/it, avr_loss=0.5]' + String.fromCharCode(13)); }, 70); setInterval(function(){}, 1000);"
+  const longCmdP = [process.execPath, '-e', longScriptP, 'pause_train_network.py', '--output_dir', outP, '--output_name', 'pausejob', '--max_train_epochs', '100']
+  const rigP = makeCtx()
+  const agentP = makeAgent('sess-P'); rigP.agents.set('sess-P', agentP)
+  apply(rigP.ctx, {
+    dataDir: dirP,
+    declaredCapabilities: [
+      { id: 'local_llm', appPath: dirP, port: 1234, stopCommand: stopStrataP, startCommand: startStrataP },
+      { id: 'lora_training', appPath: dirP, runCommand: [process.execPath, '-e', 'process.exit(0)'], requiredFreeRamMb: 100, requiredFreeVramMb: 100 },
+    ],
+    autoProbe: true, probeTimeoutMs: 40, __prober: proberP,
+    __resourcesProvider: async () => ({ totalRamMb: 65536, freeRamMb: 50000, gpuFreeMb: 12000, gpuTotalMb: 12282 }),
+    delegate: { fallbackMs: 30, stopWaitSec: 0.2, readyTimeoutSec: 0.3, stopTimeoutSec: 10, startTimeoutSec: 10, runTimeoutSec: 60 },
+  })
+  await tick(120)
+  const TP = rigP.tools; const cP = rigP.ctx.__lrc
+  const pP = await TP.get('lrc_plan_workflow').execute({ goal: '暂停测试', steps: [{ title: '长训练（可暂停）', capability: 'lora_training', phase: 'smoke', runCommand: longCmdP, runCwd: dirP }] }, { agent: { id: 'sess-P' } })
+  const dP = await TP.get('lrc_delegate').execute({ workflowId: pP.data.workflowId, stepId: 's1' }, { agent: { id: 'sess-P' } })
+  const jobP = dP.data.jobId
+  const startedP = await waitFor(() => {
+    const j = cP.state.jobs[jobP]
+    const lp = join(dirP, 'jobs', `${jobP}.run.log`)
+    return j && j.status === 'running' && existsSync(lp) && readFileSync(lp, 'utf8').includes('steps:')
+  }, 6000, 60)
+  check('暂停测试任务已启动（local_llm 被停让位，训练日志出现 tqdm 进度）', Boolean(startedP) && !existsSync(strataUpP) && cP.activeProcs.has(jobP), String(startedP))
+  check('首次运行自动追加可暂停检查点参数（effectiveCommand 含 --save_every_n_steps 20）', /--save_every_n_steps 20/.test(commandText(cP.state.jobs[jobP]?.effectiveCommand ?? [])), commandText(cP.state.jobs[jobP]?.effectiveCommand ?? []).slice(-110))
+  await tick(240)
+  writeFakeCkpt(join(outP, 'pausejob-000001.safetensors'), { ss_steps: '10', ss_epoch: '1' })
+  const pausedP = await cP.pauseJob({ reason: 'selftest_pause' })
+  const jP = cP.state.jobs[jobP] ?? {}
+  const wfP = cP.state.workflows[pP.data.workflowId] ?? {}
+  check('pauseJob：记录进度+检查点，job/step/workflow 标 paused，释放租约',
+    pausedP.ok === true && pausedP.status === 'paused' && jP.status === 'paused' && jP.pause?.checkpoint?.kind === 'weights' && jP.pause?.checkpoint?.steps === 10 &&
+    wfP.steps?.[0]?.status === 'paused' && wfP.status === 'paused' && !cP.state.leases.gpu &&
+    jP.pause?.progress?.total === 1000 && (jP.pause?.progress?.current ?? 0) >= 1,
+    JSON.stringify({ job: jP.status, ck: jP.pause?.checkpoint?.kind, steps: jP.pause?.checkpoint?.steps, prog: jP.pause?.progress?.current, total: jP.pause?.progress?.total, lease: Boolean(cP.state.leases.gpu) }))
+  await tick(220)
+  const sizeA = readFileSync(join(dirP, 'jobs', `${jobP}.run.log`)).length
+  await tick(260)
+  const sizeB = readFileSync(join(dirP, 'jobs', `${jobP}.run.log`)).length
+  check('pauseJob：进程树已结束（日志不再增长、activeProcs 清空），未重启被停的 local_llm（显存/内存保持空闲）',
+    sizeA === sizeB && !cP.activeProcs.has(jobP) && !existsSync(strataUpP) && (jP.restarts?.length ?? 0) === 0, `size ${sizeA}->${sizeB} strataUp=${existsSync(strataUpP)}`)
+  const ovPausedP = await collectOverview(cP, { version: '1.8.0-test' })
+  check('暂停概览：verdict=paused、进度保留、controls 可恢复、提示检查点与恢复方式',
+    ovPausedP.verdict === 'paused' && ovPausedP.progress?.kind === 'training' && ovPausedP.progress?.current >= 1 && ovPausedP.progress?.total === 1000 &&
+    ovPausedP.controls?.canPause === false && ovPausedP.controls?.canResume === true && ovPausedP.controls?.pausedJobId === jobP &&
+    (ovPausedP.hints ?? []).some((h) => /已保存检查点：pausejob-000001\.safetensors/.test(h)) && (ovPausedP.hints ?? []).some((h) => /恢复任务/.test(h)),
+    `${ovPausedP.verdict} | ${ovPausedP.headline} | ${ovPausedP.hints?.[1] ?? ''}`)
+  const dP2 = await TP.get('lrc_delegate').execute({ workflowId: pP.data.workflowId }, { agent: { id: 'sess-P' } })
+  check('暂停期间同一工作流拒绝重复委托（status=paused）', dP2.data.status === 'paused', dP2.data.status)
+  // 用户暂停期间启动本地模型看效果 → 恢复时自动清理（stopCommand）并从检查点以 weights 续跑
+  writeFileSync(strataUpP, 'up')
+  const resumedP = await cP.resumePausedJob({ reason: 'selftest_resume' })
+  const jP2 = cP.state.jobs[jobP] ?? {}
+  check('resumePausedJob：自动清理同组占用（local_llm stopCommand），从权重检查点续跑（progressBase=10, 剩余 990 步）',
+    resumedP.ok === true && resumedP.status === 'resumed' && resumedP.strategy === 'weights' && resumedP.progressBase === 10 && resumedP.remainingSteps === 990 &&
+    resumedP.cleaned?.[0]?.capability === 'local_llm' && resumedP.cleaned?.[0]?.method === 'stopCommand' &&
+    !existsSync(strataUpP) && /--network_weights /.test(commandText(jP2.effectiveCommand ?? [])) && /--max_train_steps 990/.test(commandText(jP2.effectiveCommand ?? [])) && !/--max_train_epochs/.test(commandText(jP2.effectiveCommand ?? [])),
+    JSON.stringify({ ok: resumedP.ok, strategy: resumedP.strategy, base: resumedP.progressBase, rem: resumedP.remainingSteps, cleaned: resumedP.cleaned?.map((x) => x.capability + ':' + x.method) }))
+  const runningP2 = await waitFor(() => cP.activeProcs.has(jobP) && cP.state.jobs[jobP]?.status === 'running', 4000, 60)
+  await tick(2300)
+  const pausedP2 = await cP.pauseJob({ reason: 'selftest_cleanup' })
+  check('恢复后任务继续运行（base 进度叠加展示）并可再次暂停清理', Boolean(runningP2) && pausedP2.ok === true && cP.state.jobs[jobP]?.status === 'paused', `${Boolean(runningP2)} / ${pausedP2.status}`)
+  const jP3 = cP.state.jobs[jobP] ?? {}
+  check('第二次暂停保留累计进度基准（progressBase=10），且不会把上次残留检查点误算到本次',
+    jP3.pause?.checkpoint?.kind === 'none' && jP3.progressBase === 10 && jP3.pause?.progress?.total === 1000 && jP3.pause?.progress?.current >= 10,
+    JSON.stringify({ ck: jP3.pause?.checkpoint?.kind, base: jP3.progressBase, cur: jP3.pause?.progress?.current }))
+  rmSync(dirP, { recursive: true, force: true })
+
+  // 20c. 恢复自动清理无 stopCommand 的同组应用（按声明端口结束进程树）+ 断点续跑命令真正执行
+  const dirQ = mkdtempSync(join(tmpdir(), 'lrc-resume-run-'))
+  const freePortQ = await new Promise((resolve) => {
+    const s = netMod.createServer()
+    s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)) })
+  })
+  const dummyCodeQ = "require('net').createServer(function(s){s.on('error',function(){});try{s.end('ok')}catch(e){}}).on('error',function(){}).listen(" + freePortQ + ",'127.0.0.1',function(){})"
+  const dummyChildQ = spawn(process.execPath, ['-e', dummyCodeQ], { stdio: 'ignore', windowsHide: true })
+  const upQ = await waitFor(() => tcpProbe(freePortQ), 4000, 60)
+  const strataUpQ = join(dirQ, 'strata.up')
+  writeFileSync(strataUpQ, 'up')
+  const stopStrataQ = [process.execPath, '-e', `try{require('fs').unlinkSync(${JSON.stringify(strataUpQ)})}catch{}`]
+  const startStrataQ = [process.execPath, '-e', `require('fs').writeFileSync(${JSON.stringify(strataUpQ)},'up')`]
+  const realProberQ = {
+    exists: (p) => { try { return existsSync(p) } catch { return false } },
+    isDir: (p) => { try { return existsSync(p) } catch { return false } },
+    tcp: (p) => (Number(p) === 1234 ? Promise.resolve(existsSync(strataUpQ)) : tcpProbe(Number(p), 300)),
+    http: async () => ({ ok: false, status: 0 }),
+  }
+  const rigQ = makeCtx()
+  const agentQ = makeAgent('sess-Q'); rigQ.agents.set('sess-Q', agentQ)
+  apply(rigQ.ctx, {
+    dataDir: dirQ,
+    declaredCapabilities: [
+      { id: 'comfyui', appPath: dirQ, port: freePortQ },
+      { id: 'local_llm', appPath: dirQ, port: 1234, stopCommand: stopStrataQ, startCommand: startStrataQ },
+      { id: 'lora_training', appPath: dirQ, runCommand: [process.execPath, '-e', 'process.exit(0)'], requiredFreeRamMb: 0, requiredFreeVramMb: 0 },
+    ],
+    autoProbe: true, probeTimeoutMs: 40, __prober: realProberQ,
+    __resourcesProvider: async () => ({ totalRamMb: 65536, freeRamMb: 50000, gpuFreeMb: 12000, gpuTotalMb: 12282 }),
+    delegate: { fallbackMs: 30, stopWaitSec: 0.5, readyTimeoutSec: 0.3, stopTimeoutSec: 10, startTimeoutSec: 10, runTimeoutSec: 20 },
+  })
+  await tick(150)
+  const cQ = rigQ.ctx.__lrc
+  const markerQ = join(dirQ, 'run-argv.json')
+  const scriptQ = "require('fs').writeFileSync(" + JSON.stringify(markerQ) + ", JSON.stringify(process.argv.slice(1)))"
+  const cmdQ = [process.execPath, '-e', scriptQ, 'q_train_network.py', '--output_dir', dirQ, '--output_name', 'q', '--max_train_epochs', '10']
+  const ckQ = join(dirQ, 'q-000004.safetensors')
+  writeFakeCkpt(ckQ, { ss_steps: '40', ss_epoch: '4' })
+  const nowQ = new Date().toISOString()
+  const wfQId = 'wf-pausedq'
+  cQ.state.workflows[wfQId] = { id: wfQId, goal: '恢复清理测试', sessionId: 'sess-Q', dynamic: true, status: 'paused', updatedAt: nowQ, nextStepId: 's1', boundaries: [], gate: { required: false, status: 'not_required', done: 0, total: 0 }, steps: [{ id: 's1', title: '假训练', capability: 'lora_training', phase: 'main', status: 'paused', feasible: true, dependsOn: [] }] }
+  cQ.state.jobs['job-pausedq'] = { id: 'job-pausedq', workflowId: wfQId, stepId: 's1', capability: 'lora_training', sessionId: 'sess-Q', phase: 'main', status: 'paused', createdAt: nowQ, startedAt: nowQ, attemptStartedAt: nowQ, pausedAt: nowQ, command: cmdQ, cwd: dirQ, env: {}, progressBase: 40, progressTotal: 100, restoreCaps: ['local_llm'], pause: { reason: 'test', queued: false, progress: { current: 42, total: 100 }, checkpoint: { kind: 'weights', path: ckQ, steps: 40, epoch: 4, totalSteps: 100, stepsPerEpoch: 10 }, restoreCaps: ['local_llm'], attemptStartedAt: nowQ } }
+  cQ._saveState()
+  const resQ = await cQ.resumePausedJob({ reason: 'test' })
+  const finishedQ = await waitFor(() => { const j = cQ.state.jobs['job-pausedq']; return j && (j.status === 'succeeded' || j.status === 'failed') }, 5000, 80)
+  const jQ = cQ.state.jobs['job-pausedq'] ?? {}
+  const argvQ = existsSync(markerQ) ? JSON.parse(readFileSync(markerQ, 'utf8')) : []
+  const portClosedQ = !(await tcpProbe(freePortQ))
+  const cleanedNamesQ = (resQ.cleaned ?? []).map((x) => x.capability + ':' + x.method)
+  check('恢复前清理同组占用：无 stopCommand 的 ComfyUI 按端口结束进程树，local_llm 用 stopCommand',
+    Boolean(upQ) && resQ.ok === true && portClosedQ && cleanedNamesQ.includes('comfyui:port_kill') && cleanedNamesQ.includes('local_llm:stopCommand') && (resQ.cleaned ?? []).every((x) => x.ok === true),
+    JSON.stringify({ up: Boolean(upQ), ok: resQ.ok, cleaned: resQ.cleaned?.map((x) => ({ c: x.capability, m: x.method, p: x.pids, ok: x.ok })), closed: portClosedQ }))
+  check('恢复续跑真正执行：传入 --network_weights <ckpt> 与 --max_train_steps 60（无 --max_train_epochs），任务成功、重开 local_llm 并唤醒会话',
+    resQ.ok === true && resQ.strategy === 'weights' && resQ.remainingSteps === 60 && Boolean(finishedQ) && jQ.status === 'succeeded' &&
+    argvQ.includes('--network_weights') && argvQ.some((a) => String(a).replace(/\\/g, '/').endsWith('q-000004.safetensors')) && argvQ.includes('--max_train_steps') && argvQ[argvQ.indexOf('--max_train_steps') + 1] === '60' && !argvQ.includes('--max_train_epochs') &&
+    existsSync(strataUpQ) && (jQ.restarts ?? []).some((r) => r.capability === 'local_llm' && r.healthy === true) &&
+    agentQ.steered.some((m) => /委托任务已结束/.test(m.content?.[0]?.text ?? '')),
+    JSON.stringify({ strategy: resQ.strategy, rem: resQ.remainingSteps, job: jQ.status, strataRestored: existsSync(strataUpQ), argvTail: argvQ.slice(-8) }))
+  try { dummyChildQ.kill() } catch { /* ignore */ }
+  rmSync(dirQ, { recursive: true, force: true })
+
+  // 20d. 面板控制端点与内嵌脚本：POST /api/pause|resume 转发给引擎，GET 405，页面含暂停/恢复按钮且脚本语法有效
+  delete process.env.LRC_NO_DASHBOARD
+  const { startDashboard } = await import('../lib/dashboard.js')
+  const dirD = mkdtempSync(join(tmpdir(), 'lrc-dashctl-'))
+  const callsD = []
+  const fakeD = {
+    state: { leases: {}, waiters: [], sessions: {}, workflows: {}, jobs: {} },
+    dataDir: dirD, registry: { capabilities: {} }, capabilityList: () => [], _sampleResources: async () => null,
+    pauseJob: async (a) => { callsD.push(['pause', a.reason]); return { ok: true, status: 'paused', message: 'fake paused' } },
+    resumePausedJob: async (a) => { callsD.push(['resume', a.reason]); return { ok: true, status: 'resumed', message: 'fake resumed' } },
+  }
+  const dashD = await startDashboard({ console_: fakeD, config: { dashboard: { port: 0, enabled: true, autoOpen: false, reuseExisting: false } }, dataDir: dirD, log: () => {}, version: '1.8.0-test' })
+  const htmlD = await (await fetch(dashD.url)).text()
+  const smD = htmlD.match(/<script>([\s\S]*?)<\/script>/)
+  let syntaxD = true
+  try { new Function(smD[1]) } catch { syntaxD = false }
+  const postP = await (await fetch(dashD.url + 'api/pause', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ reason: 'dash_test' }) })).json()
+  const postR = await (await fetch(dashD.url + 'api/resume', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).json()
+  const getP = await fetch(dashD.url + 'api/pause', { method: 'GET' })
+  check('面板控制：HTML 含暂停/恢复按钮与脚本（语法正确），POST /api/pause|resume 转发到引擎，GET 返回 405',
+    /btn-pause/.test(htmlD) && /btn-resume/.test(htmlD) && /\/api\/pause/.test(htmlD) && /\/api\/resume/.test(htmlD) && /v-paused/.test(htmlD) && syntaxD &&
+    postP.ok === true && postP.message === 'fake paused' && postR.ok === true && postR.message === 'fake resumed' && getP.status === 405 && callsD.length === 2 && callsD[0][1] === 'dash_test',
+    JSON.stringify({ syntaxD, postP: postP.status, postR: postR.status, get: getP.status, calls: callsD }))
+  await dashD.close()
+  rmSync(dirD, { recursive: true, force: true })
 
   process.env.LRC_NO_DASHBOARD = '1'
   rmSync(dir6, { recursive: true, force: true })

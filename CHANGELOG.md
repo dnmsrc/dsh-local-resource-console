@@ -1,5 +1,44 @@
 # Changelog
 
+## 1.8.0 - 2026-12-29
+
+用户需求：训练/其它长任务中途想看效果（或打游戏/启动 ComfyUI/本地模型），需要**暂停与恢复机制**——暂停记录状态和进度、自动停止任务并空出显存/内存；恢复时自动清理显存/内存后接着之前的进度继续。
+
+### 新增
+
+- **状态面板「暂停任务 / 恢复任务」按钮**：运行中显示「暂停任务（释放显存/内存）」，暂停时显示「恢复任务（清理后继续）」；新增 `POST /api/pause`、`POST /api/resume`（仅本机 127.0.0.1，GET 返回 405）；暂停态有独立判定 `verdict=paused`（青绿色横幅）、步骤卡片「已暂停」、进度保留、检查点与恢复说明；面板不再只是只读（仅新增暂停/恢复两个控制，其它仍只读）。
+- **会话侧工具（共 13 个）**：`lrc_pause_task { jobId?, workflowId?, stepId?, reason? }`、`lrc_resume_task {...}`；系统提示新增规则 9；`lrc_status` 显示已暂停任务列表与恢复方式；暂停期间同一工作流 `lrc_delegate` 返回 `paused` 拒绝重复委托；`isActive()` 包含 paused job。
+- **暂停（`ResourceConsole.pauseJob`）**：
+  - 运行中：记录暂停原因；用 `taskkill /PID /T /F`（POSIX SIGTERM→SIGKILL）结束整个进程树（修复此前超时只 `child.kill()` 会留下 `bash -lc`/python 孙进程占显存的问题）；释放租约；**不重启**被停的让位能力（如 Strata），保持显存/内存空闲；不唤醒会话；
+  - 记录进度快照：读 `<dataDir>/jobs/<jobId>.run.log` 尾部解析最后一条 tqdm（当前/总步数、耗时、ETA、loss、最后一行）；
+  - 记录检查点：按本次 attempt 开始时间过滤（避免把上次残留/半截文件当检查点），扫描 `<output_dir>/<output_name>-...`：权重 `.safetensors`（读头部元数据 `ss_steps/ss_epoch`，校验头部+数据区长度，半截文件跳过）、accelerate state 目录（校验 `model.safetensors` 有效且各文件非空）；记录 `kind/path/steps/epoch/totalSteps/stepsPerEpoch`；
+  - job/step/workflow 标 `paused`；排队中未启动的 job 也可暂停（不启动进程）。
+- **恢复（`ResourceConsole.resumePausedJob`）**：
+  - **自动清理显存/内存**：审计同组仍在运行的能力——有 `stopCommand` 用它（如 Strata），没有配置 `stopCommand`（如 ComfyUI）时按声明端口 `netstat -ano` 找 PID → `taskkill /T /F` 结束进程树并等端口关闭；清理后二次审计；再按能力阈值校验可用内存/显存（最多重试 4 次等待释放），不足则返回 `insufficient_resources` 并提示关闭游戏/其它程序，不硬启动；
+  - **接着进度续跑（musubi-tuner 自动换算）**：
+    - 权重检查点：加 `--network_weights <ckpt>`；state 检查点：加 `--resume <stateDir>`（含优化器/调度器状态）；
+    - 移除 `--max_train_epochs`/原 `--max_train_steps`，追加 `--max_train_steps <剩余步数>`（`总步数 = 原 max_train_steps / 进度 total / max_train_epochs × stepsPerEpoch`；因 musubi-tuner 的 `--resume` 实际不跳过已完成步数，旧式 `--max_train_epochs 48 --resume state(24 epoch)` 会多训一倍）；
+    - 也支持步骤/能力级 `resumeCommand` 模板（`{checkpoint}`/`{step}`/`{epoch}`/`{totalSteps}`/`{remainingSteps}`）；
+    - 无检查点/非训练命令：明确降级为从头重跑该步骤并在界面/工具返回中标注；
+  - 恢复同一 job 记录（保留 `progressBase/progressTotal/resumeCount/pauseHistory/resumePlan`），继续写同一个 run.log；面板进度/ETA 按「累计基准 + 本次本地进度」显示；恢复完成后按 `restoreCaps` 重新拉起之前停掉的会话模型（Strata）并唤醒会话；
+  - 恢复前若有其它活动 job 或同组租约被占：返回 `busy`。
+- **首次运行自动准备命令**：
+  - 检测到 `--resume <state>` + `--max_train_epochs E` 时（musubi 多阶段续训常见写法），从 state/sibling 权重元数据推算已完成步数，自动改写为剩余 `--max_train_steps`（修正「续训到 N epoch」翻倍训练的问题），并记入 `job.commandNotes`；
+  - 给 musubi 训练命令自动追加可暂停检查点参数 `--save_every_n_steps 20 --save_last_n_steps 1`（已有 `--save_every_n_steps` 不重复加；非训练命令如 H3 生成不动；`pause.autoCheckpoint=false` 可关闭，`pause.checkpointEverySteps`/`checkpointKeep`/`waitSec` 可调）。
+- 新模块 `lib/resume.js`：命令参数解析（token 数组 / `bash -lc` 字符串）、safetensors 头部只读解析与完整性校验、检查点发现、`--resume` 预算修正、检查点参数追加、恢复计划、tqdm 解析。
+
+### 验证
+
+- `selftest` **135/135**（新增 23 项：检查点发现/半截跳过/state 优先、参数追加与 bash 语法校验、`--resume` 预算修正、weights/state/restart/custom 恢复规划、暂停全流程（进程树结束、日志停止增长、不重启 local_llm、进度+检查点记录、概览 paused/controls）、暂停期拒绝重复委托、恢复自动清理（stopCommand + 无 stopCommand 按端口杀真实占位进程）、续跑命令参数落地与成功唤醒、重开 local_llm、面板 POST/GET/HTML/内嵌脚本语法）、`selfcheck 25/25`、`e2e-dsh 7/7`。
+- 注：测试均使用临时目录/随机端口/占位进程，不触碰正在运行的真实训练与 8790 面板。
+
+### 边界（如实说明）
+
+- 暂停不是 OS 级冻结：进程必须结束才能释放显存/内存，因此**恢复精度取决于检查点间隔**（默认自动补每 20 步一个权重检查点，约损失 ≤20 步；若命令带 `--save_state` 则优先 state 续跑，保留优化器状态；权重续跑会重置优化器状态与数据顺序）；没有检查点的任务或 H3 单次生成等非训练步骤恢复=从头重跑该步骤。
+- 暂停期间租约已释放：如果此时别的会话占用了 GPU 组，恢复会返回 `busy`，需先释放。
+- 用户在暂停期间启动的游戏/未声明程序不会被自动结束；恢复前内存/显存校验不足会明确报 `insufficient_resources` 并提示关闭后重试。
+- 当前 dsh 进程若还在跑旧版（如 1.7.0 内存代码），需重启 dsh 才加载 1.8.0；训练运行中不要重启 dsh（会中断任务）。
+
 ## 1.7.0 - 2026-12-29
 
 完整审计插件运行日志（state.json / jobs/*.log / dashboard.json / 40+ 历史任务日志）后修复的问题（训练期间线上代码仍在 1.6.1 内存中运行，本版本在下次重启 dsh 后加载）。
