@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.8.3 - 2026-12-29
+
+修复真实事故（10:03）：子智能体会话 `54857123` 在 `turn/end` 正式委托 `job-my82azla-4vv` 后立刻结束，插件 2ms 后就停掉 Strata；160ms 后 dsh 把「子智能体已完成」通知注入父会话并触发新一轮（模型请求），父会话 5 次重试全部 `ECONNREFUSED` → 整轮失败；任务结束唤醒又发往已结束的子智能体会话，报「Agent 不在线」，主会话拿不到 job 结果。
+
+- **停模型前等安静窗口**：`delegate.settleMs`（默认 1500ms）——`turn/end`/`agent/status=idle` 不再立即停本地模型，而是等最后 Agent 活动静默满 settleMs。
+- **全局 Agent 空闲检查**：不再只看委托会话；插件通过 `agent/status` 跟踪所有在线 Agent，`anyAgentBusy()` 发现任一会话 running（例如父会话被通知触发的新一轮）就延后 `busyPollMs` 复查，直到全部空闲（上限 `maxBusyWaitSec`，超时才带警告继续）。
+- **唤醒回根会话**：记录 `rootSessionId / parentSessionId`（沿 session header 的 `origin=subagent`/`parentSession` 链向上追溯）；任务结束按「根会话 → 原会话 → 父会话」依次唤醒，记录 `wakeTarget`；子智能体已离线时父会话可正常收到结果继续 main 步骤。
+- **失败分类**：新增 ComfyUI 工作流校验错误（`prompt_outputs_failed_validation` / `Value not in list` / `clip_name`）→ `config`，建议按可用 models 列表修正模型文件名（本次 smoke 另有一个独立失败原因：脚本里 `clip_name: Krea2\\qwen3vl_4b_bf16.safetensors` 不在 ComfyUI 可用列表）。
+- 自测新增 5 项回归（子智能体委托记录根会话、安静窗口、父会话 running 不误停、恢复执行、优先唤醒父会话）与失败分类断言；`selftest` 145/145。
+
+
 ## 1.8.2 - 2026-12-29
 
 - 修正 1.8.1 的打扰：用户明确要求「会话在需要使用插件时才自动唤起界面，不能在 dsh 启动时就弹——可能在 dsh 里做别的事」。现在 **`auto` 模式启动时永不弹浏览器**：

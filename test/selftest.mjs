@@ -1064,6 +1064,68 @@ try {
     `opens=${rigE.ctx.__lrc.browserOpens} port=${odE.data.port} expect=${dashE?.port}`)
   await dashE?.close?.()
   rmSync(dirE, { recursive: true, force: true })
+
+  // ---------- 21. 1.8.3：子智能体委托后父会话被“子智能体完成”通知触发新一轮（真实事故 10:03） ----------
+  //    停本地模型前必须：① 等安静窗口 settleMs；② 所有在线 Agent 都 idle（不只委托会话）；
+  //    任务结束唤醒优先回根会话（父会话），不是已结束/离线的子智能体。
+  const dirS = mkdtempSync(join(tmpdir(), 'lrc-settle-'))
+  const stopS = join(dirS, 'stop.txt'), runS = join(dirS, 'run.txt'), startS = join(dirS, 'start.txt')
+  const rigS = makeCtx()
+  const subS = makeAgent('sess-sub')
+  subS.session = { header: { id: 'sess-sub', origin: 'subagent', delegationDepth: 1, parentSession: 'sess-parent' } }
+  subS.status = 'idle'
+  const parentS = makeAgent('sess-parent')
+  parentS.session = { header: { id: 'sess-parent' } }
+  parentS.status = 'idle'
+  rigS.agents.set('sess-sub', subS)
+  rigS.agents.set('sess-parent', parentS)
+  const netS = { 1234: true } // local_llm 在线 → 委托时会被审计到并需要停让位/重启恢复
+  const proberS = { exists: () => true, isDir: () => true, tcp: async (p) => Boolean(netS[String(p)]), http: async () => ({ ok: false, status: 0 }) }
+  apply(rigS.ctx, {
+    dataDir: dirS, dashboard: { enabled: false },
+    declaredCapabilities: [
+      { id: 'local_llm', stopCommand: mkEval(stopS, 'STOP\n'), startCommand: mkEval(startS, 'START\n') },
+      { id: 'lora_training', appPath: dirS, runCommand: mkEval(runS, 'RUN\n'), runCwd: dirS, requiredFreeRamMb: 100, requiredFreeVramMb: 0 },
+    ],
+    autoProbe: true, probeTimeoutMs: 40, __prober: proberS,
+    __resourcesProvider: async () => ({ totalRamMb: 65536, freeRamMb: 50000, gpuFreeMb: 12000 }),
+    delegate: { fallbackMs: 2000, settleMs: 140, busyPollMs: 30, maxBusyWaitSec: 5, stopWaitSec: 0.1, readyTimeoutSec: 0.5, stopTimeoutSec: 10, startTimeoutSec: 10, runTimeoutSec: 10 },
+  })
+  await tick(100)
+  const TS = rigS.tools
+  const pS = await TS.get('lrc_plan_workflow').execute({ goal: '子智能体委托回归测试', steps: [{ title: 'smoke 任务', capability: 'lora_training', phase: 'smoke' }] }, { agent: subS })
+  const dS = await TS.get('lrc_delegate').execute({ workflowId: pS.data.workflowId, stepId: 's1' }, { agent: subS })
+  const jobS = dS.data.jobId
+  check('1.8.3 子智能体委托：任务记录根会话（父会话）', rigS.ctx.__lrc.state.jobs[jobS]?.rootSessionId === 'sess-parent' && rigS.ctx.__lrc.state.jobs[jobS]?.parentSessionId === 'sess-parent',
+    `root=${rigS.ctx.__lrc.state.jobs[jobS]?.rootSessionId} parent=${rigS.ctx.__lrc.state.jobs[jobS]?.parentSessionId}`)
+  rigS.ctx.__lrc.notifyTurnEnd('sess-sub')
+  await tick(40)
+  check('1.8.3 turn/end 后安静窗口（settleMs）内不立即停模型',
+    rigS.ctx.__lrc.state.jobs[jobS]?.status === 'queued' && !existsSync(stopS),
+    `status=${rigS.ctx.__lrc.state.jobs[jobS]?.status} stop=${existsSync(stopS)}`)
+  // 父会话收到“子智能体已完成”通知 → 触发新一轮模型请求
+  parentS.status = 'running'
+  rigS.ctx.fire('agent/status', { agent: parentS, status: 'running' })
+  await tick(340) // 远超 settleMs(140ms) + 多个 busyPollMs(30ms)
+  check('1.8.3 其它会话（父会话）running 时不停模型（job 仍 queued、未执行 stop）',
+    rigS.ctx.__lrc.state.jobs[jobS]?.status === 'queued' && !existsSync(stopS),
+    `status=${rigS.ctx.__lrc.state.jobs[jobS]?.status} stop=${existsSync(stopS)}`)
+  parentS.status = 'idle'
+  rigS.ctx.fire('agent/status', { agent: parentS, status: 'idle' })
+  const finishedS = await waitFor(() => {
+    const j = rigS.ctx.__lrc.state.jobs[jobS]
+    return j && (j.status === 'succeeded' || j.status === 'failed')
+  }, 8000, 50)
+  const jS = rigS.ctx.__lrc.state.jobs[jobS] ?? {}
+  check('1.8.3 所有 Agent 空闲且安静窗口结束后才停模型、执行并重启恢复',
+    Boolean(finishedS) && jS.status === 'succeeded' && existsSync(stopS) && existsSync(runS) && existsSync(startS),
+    `status=${jS.status} stop=${existsSync(stopS)} run=${existsSync(runS)} start=${existsSync(startS)}`)
+  check('1.8.3 任务结束优先唤醒根会话（父会话），不唤醒已结束的子智能体',
+    jS.wakeOk === true && jS.wakeTarget === 'sess-parent' && parentS.steered.length > 0 && subS.steered.length === 0,
+    `wakeOk=${jS.wakeOk} target=${jS.wakeTarget} parentSteered=${parentS.steered.length} subSteered=${subS.steered.length}`)
+  check('失败分类：ComfyUI 校验错误（clip_name 不在可用列表）归为 config 并提示模型文件名',
+    (() => { const c = classifyFailure('HTTP 400 prompt_outputs_failed_validation value_not_in_list clip_name'); return c.kind === 'config' && /ComfyUI/.test(c.advice ?? '') && /clip_name/.test(c.advice ?? '') })(), '')
+  rmSync(dirS, { recursive: true, force: true })
   process.env.LRC_NO_DASHBOARD = '1'
   rmSync(dir6, { recursive: true, force: true })
 } finally {

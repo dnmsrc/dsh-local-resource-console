@@ -44,6 +44,9 @@
         # 能力声明里可覆盖预检阈值：requiredFreeRamMb / requiredFreeVramMb（lora_training 默认 26000 / 8000）
         # 1.2.0 委托执行（lrc_delegate）时序参数：无 turn/end 时兜底 fallbackMs；停/启/跑各自超时（秒）
         # delegate:
+        # 1.8.3：停本地模型前的保护（默认值）——
+        #   settleMs: 1500          # 本轮结束/空闲后的安静窗口（毫秒）：等“紧接着被通知/队列触发的后续轮次”出现
+        #   maxBusyWaitSec: 180     # 任一在线会话 Agent 仍 running 时最多等多久（秒），超过才带警告继续
         #   fallbackMs: 3000
         #   stopTimeoutSec: 120
         #   stopWaitSec: 20
