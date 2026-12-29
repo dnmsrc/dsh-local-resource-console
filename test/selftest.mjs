@@ -118,11 +118,11 @@ try {
   check('注册了系统提示节', sections.length === 1 && sections[0].name === 'local-resource-console:policy', sections[0]?.name ?? 'none')
   check('注册了 agent/created 钩子', (handlers.get('agent/created')?.length ?? 0) === 1)
   const policy0 = sections[0].text()
-  check('系统提示说明必须走调度台', /lrc_plan_workflow/.test(policy0) && /禁止自行启动/.test(policy0))
+  check('系统提示说明必须走调度台且通用（不绑定特定软件）', /lrc_plan_workflow/.test(policy0) && /禁止绕过调度台/.test(policy0) && !/Strata|ComfyUI|LoRA/.test(policy0))
 
   // ---------- 2. 声明 + 探测 + 登记 ----------
   const decl = tools.get('lrc_declare_capabilities')
-  const r1 = await decl.execute({ capabilities: ['comfyui', { id: 'local_llm', appPath: fakeApp }, { id: 'lora_training', appPath: join(dataDir, 'no-such-lora-dir') }] }, { agent: { id: 'sess-A' } })
+  const r1 = await decl.execute({ capabilities: [{ id: 'comfyui', appPath: fakeApp }, { id: 'local_llm', appPath: fakeApp }, { id: 'lora_training', appPath: join(dataDir, 'no-such-lora-dir') }] }, { agent: { id: 'sess-A' } })
   check('声明返回已登记', r1.data.capabilities.every((c) => c.ok !== false), r1.text.split('\n')[1]?.trim())
   const regFile = join(dataDir, 'registry.json')
   check('registry.json 已落盘', existsSync(regFile))
@@ -133,23 +133,35 @@ try {
 
   // ---------- 3. 工作流生成与边界 ----------
   const plan = tools.get('lrc_plan_workflow')
-  const r2 = await plan.execute({ goal: '用本地模型想一个主题，再用 ComfyUI 出图' }, { agent: { id: 'sess-A' } })
+  // 通用化：不带 steps 不套固定模板，只返回空工作流与“请动态编排”的边界
+  const r2b = await plan.execute({ goal: '用本地模型想一个主题，再用 ComfyUI 出图' }, { agent: { id: 'sess-A' } })
+  const wfEmpty = ctx.__lrc.state.workflows[r2b.data.workflowId]
+  check('通用化：不带 steps 不内置固定流程，返回空工作流与动态编排边界', r2b.data.feasible === false && wfEmpty.steps.length === 0 && /不内置固定流程|动态编排/.test(r2b.text), r2b.data.boundaries?.[0] ?? '')
+
+  // 动态编排：显式 steps（任意能力 id）→ 校验可行性/下一步/文本
+  const r2 = await plan.execute({ goal: '主题规划并出图', steps: [
+    { title: '主题规划', capability: 'local_llm', phase: 'smoke' },
+    { title: '出图', capability: 'comfyui', phase: 'main' },
+  ], skipSmoke: true }, { agent: { id: 'sess-A' } })
   const wfId = r2.data.workflowId
-  check('主题→出图 生成 2 步可执行工作流', r2.data.feasible === true && r2.data.nextStepId === 's1', `wf=${wfId} next=${r2.data.nextStepId}`)
-  check('工作流文本含步骤与边界说明', /s1 \[local_llm\]/.test(r2.text) && /s2 \[comfyui\]/.test(r2.text))
+  check('动态编排生成 2 步可执行工作流', r2.data.dynamic === true && r2.data.feasible === true && r2.data.nextStepId === 's1', `wf=${wfId} next=${r2.data.nextStepId}`)
+  check('工作流文本含步骤', /s1 \[local_llm\]/.test(r2.text) && /s2 \[comfyui\]/.test(r2.text))
 
-  const r2b = await plan.execute({ goal: '完整流程：本地模型规划、ComfyUI 出图并验收' }, { agent: { id: 'sess-A' } })
-  check('组合流程识别 3 步（plan/run/review）', r2b.data.workflowId && /\[local_llm\].*\[comfyui\].*\[local_llm\]/s.test(r2b.text), r2b.data.workflowId)
+  const r2c = await plan.execute({ goal: '三步组合流程', steps: [
+    { title: '规划', capability: 'local_llm' }, { title: '执行', capability: 'comfyui' }, { title: '验收', capability: 'local_llm' },
+  ], skipSmoke: true }, { agent: { id: 'sess-A' } })
+  check('动态编排支持任意多步/自定义标题', Boolean(r2c.data.workflowId) && /s1 \[local_llm\]/.test(r2c.text) && /s2 \[comfyui\]/.test(r2c.text) && /s3 \[local_llm\]/.test(r2c.text), r2c.data.workflowId)
 
-  // 目标提到 LoRA 训练：lora_training 未找到应用 → 边界
-  const r3 = await plan.execute({ goal: '训练一个 LoRA 并验收' }, { agent: { id: 'sess-A' } })
-  check('LoRA 训练流程生成并标边界', r3.data.feasible === false && r3.data.boundaries.length > 0, r3.data.boundaries[0] ?? '无边界')
+  // 自定义能力（不在内置示例里）同样可编排；未探测到应用 → 边界
+  const r3 = await plan.execute({ goal: '自定义能力编排', steps: [{ title: '训练', capability: 'lora_training' }], skipSmoke: true }, { agent: { id: 'sess-A' } })
+  check('未探测到应用的能力步骤标边界且阻塞', r3.data.feasible === false && r3.data.boundaries.length > 0, r3.data.boundaries[0] ?? '无边界')
   const wf3 = ctx.__lrc.state.workflows[r3.data.workflowId]
   check('不可行步骤标 blocked+feasible=false', wf3.steps.some((s) => s.feasible === false && s.status === 'blocked'))
 
-  // 已声明且找到应用的图像目标 → 单步可行
-  const r3b = await plan.execute({ goal: '把图片做高清修复' }, { agent: { id: 'sess-A' } })
-  check('图像目标识别为单步 comfyui 且可行', r3b.data.feasible === true && /\[comfyui\]/.test(r3b.text), `feasible=${r3b.data.feasible}`)
+  // 自定义 id（通用性）：任意 id + appPath 声明后可编排为可行步骤
+  const rCustom = await decl.execute({ capabilities: [{ id: 'custom_video_tool', label: '自定义视频工具', appPath: fakeApp }] }, { agent: { id: 'sess-A' } })
+  const r3b = await plan.execute({ goal: '自定义能力单步', steps: [{ title: '自定义处理', capability: 'custom_video_tool' }], skipSmoke: true }, { agent: { id: 'sess-A' } })
+  check('自定义能力 id（非内置模板）可声明并编排为可行步骤', rCustom.data.capabilities?.[0]?.ok !== false && r3b.data.feasible === true && /\[custom_video_tool\]/.test(r3b.text), `feasible=${r3b.data.feasible}`)
 
   // ---------- 4. 租约互斥 + 会话挂起 ----------
   const acq = tools.get('lrc_acquire')
@@ -158,7 +170,7 @@ try {
   check('会话 A 获取 local_llm → granted', a1.data.status === 'granted' && a1.data.group === 'gpu', a1.data.status)
 
   const agentB = makeAgent('sess-B'); agents.set('sess-B', agentB)
-  const planB = await plan.execute({ goal: '用本地模型整理素材并出图' }, { agent: { id: 'sess-B' } })
+  const planB = await plan.execute({ goal: '会话 B 出图', steps: [{ title: '出图', capability: 'comfyui' }], skipSmoke: true }, { agent: { id: 'sess-B' } })
   const wfB = planB.data.workflowId
   const b1 = await acq.execute({ capability: 'comfyui', workflowId: wfB, stepId: 's1' }, { agent: { id: 'sess-B' } })
   check('会话 B 请求同组能力 → suspended 并保留进度', b1.data.status === 'suspended' && b1.data.queued === true, b1.data.status)
@@ -236,7 +248,7 @@ try {
   const rig3 = makeCtx()
   apply(rig3.ctx, {
     dataDir: dir3,
-    declaredCapabilities: ['local_llm', 'comfyui', { id: 'lora_training', appPath: fakeApp }],
+    declaredCapabilities: [{ id: 'local_llm', appPath: fakeApp }, { id: 'comfyui', appPath: fakeApp }, { id: 'lora_training', appPath: fakeApp, requiredFreeRamMb: 26000, requiredFreeVramMb: 8000 }],
     autoProbe: true,
     suspendOnConflict: true,
     probeTimeoutMs: 60,
@@ -271,7 +283,7 @@ try {
   check('释放后复检：能力仍在线 → stillRunning 警告', (y2.data.stillRunning ?? []).some((s) => s.capability === 'comfyui') && /释放后复检/.test(y2.text), y2.data.stillRunning?.length ?? 0)
 
   // (e) 失败自动分类
-  const wf4 = await T3.get('lrc_plan_workflow').execute({ goal: '用 ComfyUI 出图' }, { agent: { id: 'sess-X' } })
+  const wf4 = await T3.get('lrc_plan_workflow').execute({ goal: '出图', steps: [{ title: '出图', capability: 'comfyui' }], skipSmoke: true }, { agent: { id: 'sess-X' } })
   const f1 = await T3.get('lrc_update_workflow').execute({ workflowId: wf4.data.workflowId, stepId: 's1', status: 'failed', note: 'numpy._core._exceptions._ArrayMemoryError: Unable to allocate 125. MiB for an array' }, { agent: { id: 'sess-X' } })
   check('失败自动分类 oom 并给出建议边界', f1.data.failureKind === 'oom' && /建议：.*内存/.test(f1.data.boundaries.join(';')), f1.data.failureKind)
   await T3.get('lrc_update_workflow').execute({ workflowId: wf4.data.workflowId, stepId: 's1', status: 'pending' }, { agent: { id: 'sess-X' } })
@@ -322,7 +334,7 @@ try {
   })
   await tick(150)
   const T4 = rig4.tools
-  const wf4d = await T4.get('lrc_plan_workflow').execute({ goal: '训练一个 LoRA' }, { agent: { id: 'sess-D' } })
+  const wf4d = await T4.get('lrc_plan_workflow').execute({ goal: '训练一个 LoRA', steps: [{ title: '训练', capability: 'lora_training', phase: 'smoke' }], skipSmoke: true }, { agent: { id: 'sess-D' } })
   // dryRun：预演不执行、不建任务、不改租约
   const dry4 = await T4.get('lrc_delegate').execute({ workflowId: wf4d.data.workflowId, dryRun: true }, { agent: { id: 'sess-D' } })
   check('delegate dryRun 预演：返回将停能力与命令校验，不创建任务/不执行命令',
@@ -362,7 +374,7 @@ try {
   }
   check('status 提示无租约/任务对应的 running 残留步骤', /疑似上次会话中断残留/.test(rig4.ctx.__lrc.statusText()), '')
   // 未配置 runCommand → 拒绝委托并解释
-  const wf4e = await T4.get('lrc_plan_workflow').execute({ goal: '用 ComfyUI 出图' }, { agent: { id: 'sess-D' } })
+  const wf4e = await T4.get('lrc_plan_workflow').execute({ goal: '出图', steps: [{ title: '出图', capability: 'comfyui' }], skipSmoke: true }, { agent: { id: 'sess-D' } })
   const d2 = await T4.get('lrc_delegate').execute({ workflowId: wf4e.data.workflowId }, { agent: { id: 'sess-D' } })
   check('未配置 runCommand 的能力拒绝委托并说明', d2.data.status === 'no_run_command' && /runCommand/.test(d2.text), d2.data.status)
   rmSync(dir4, { recursive: true, force: true })
@@ -374,7 +386,7 @@ try {
   apply(rig5.ctx, {
     dataDir: dir5,
     declaredCapabilities: [
-      'local_llm', 'comfyui',
+      { id: 'local_llm', appPath: dir5 }, { id: 'comfyui', appPath: dir5 },
       { id: 'lora_training', appPath: dir5, runCommand: [process.execPath, '-e', 'console.log("MAIN_RUN")'], smokeCommand: [process.execPath, '-e', 'console.log("SMOKE_RUN")'], requiredFreeRamMb: 1000, requiredFreeVramMb: 0 },
     ],
     autoProbe: true, probeTimeoutMs: 40,
@@ -546,7 +558,7 @@ try {
     check('cwd 无 logs/ 时回退解析 job run.log 的 tqdm 进度（进度条/ETA/loss/日志新鲜度）',
       ovRunlog.progress?.kind === 'training' && ovRunlog.progress?.current === 971 && ovRunlog.progress?.total === 1036 &&
       ovRunlog.progress?.logFile === 'job-runlog.run.log' && ovRunlog.progress?.loss === 0.065 && runlogJob.activity?.step?.current === 971 &&
-      (ovRunlog.hints ?? []).some((h) => /训练日志 \d+ 秒前刚更新/.test(h)),
+      (ovRunlog.hints ?? []).some((h) => /任务日志 \d+ 秒前刚更新/.test(h)),
       `${ovRunlog.progress?.current}/${ovRunlog.progress?.total} ${ovRunlog.progress?.logFile} | ${String(ovRunlog.headline).slice(0, 80)}`)
     delete c6.state.jobs['job-runlog']
   }
@@ -637,7 +649,7 @@ try {
   })
   await tick(120)
   const T9 = rig9.tools
-  const p9 = await T9.get('lrc_plan_workflow').execute({ goal: '训练一个 LoRA', sessionId: 'current' }, { agent: { id: 'sess-9' } })
+  const p9 = await T9.get('lrc_plan_workflow').execute({ goal: '训练一个 LoRA', sessionId: 'current', steps: [{ title: '训练', capability: 'lora_training', phase: 'smoke' }], skipSmoke: true }, { agent: { id: 'sess-9' } })
   check('sessionId 占位符 current 被纠正为真实会话 id', rig9.ctx.__lrc.state.workflows[p9.data.workflowId]?.sessionId === 'sess-9', String(rig9.ctx.__lrc.state.workflows[p9.data.workflowId]?.sessionId))
   const d9 = await T9.get('lrc_delegate').execute({ workflowId: p9.data.workflowId }, { agent: { id: 'sess-9' } })
   const job9id = d9.data.jobId
@@ -1123,8 +1135,8 @@ try {
   check('1.8.3 任务结束优先唤醒根会话（父会话），不唤醒已结束的子智能体',
     jS.wakeOk === true && jS.wakeTarget === 'sess-parent' && parentS.steered.length > 0 && subS.steered.length === 0,
     `wakeOk=${jS.wakeOk} target=${jS.wakeTarget} parentSteered=${parentS.steered.length} subSteered=${subS.steered.length}`)
-  check('失败分类：ComfyUI 校验错误（clip_name 不在可用列表）归为 config 并提示模型文件名',
-    (() => { const c = classifyFailure('HTTP 400 prompt_outputs_failed_validation value_not_in_list clip_name'); return c.kind === 'config' && /ComfyUI/.test(c.advice ?? '') && /clip_name/.test(c.advice ?? '') })(), '')
+  check('失败分类：输入/工作流参数校验错误（如模型文件名不在可用列表）归为 config 并给通用建议',
+    (() => { const c = classifyFailure('HTTP 400 prompt_outputs_failed_validation value_not_in_list clip_name'); return c.kind === 'config' && /可用列表|工作流参数/.test(c.advice ?? '') })(), '')
   rmSync(dirS, { recursive: true, force: true })
   process.env.LRC_NO_DASHBOARD = '1'
   rmSync(dir6, { recursive: true, force: true })

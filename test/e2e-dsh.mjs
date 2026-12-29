@@ -1,6 +1,6 @@
 /** 一键端到端验证（真实 dsh + 独立 DSH_HOME 沙箱 + mock LLM，不占 GPU、不碰 ~/.dsh）：
  *   1) 准备 test-home/profiles/headless（复制 headless 配置 + 联接 @deepseek-ai 包 + dsh plugin add 本插件）
- *   2) 起 mock LLM（8791）
+ *   2) 起 mock LLM（18791，避开本机面板端口 8790-8798）
  *   3) 以 DSH_HOME=test-home 跑 `dsh --profile headless --patch test/e2e-mock.patch.yml "任务"`
  *   4) 断言：插件激活、模型成功调用 lrc_status 工具、初始化探测登记落盘
  *
@@ -18,7 +18,7 @@ const TEST_HOME = join(ROOT, 'test-home')
 const PROFILE = join(TEST_HOME, 'profiles', 'headless')
 const SRC_HEADLESS = join(homedir(), '.dsh', 'profiles', 'headless')
 const SHARED_AI = join(homedir(), '.dsh', 'profiles', 'node_modules', '@deepseek-ai')
-const MOCK_PORT = 8791
+const MOCK_PORT = 18791
 const results = []
 const check = (name, ok, detail = '') => { results.push({ name, ok: Boolean(ok), detail }); console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? `  — ${detail}` : ''}`) }
 
@@ -33,12 +33,17 @@ for (const f of ['cordis.yml', 'cordis.patch.yml', 'pnpm-workspace.yaml', 'packa
   if (!existsSync(dst) && existsSync(join(SRC_HEADLESS, f))) cpSync(join(SRC_HEADLESS, f), dst)
 }
 // 覆盖测试配置：声明两个能力（初始化自动探测登记）
+const fakeLocal = join(TEST_HOME, 'fake-local-llm')
+const fakeComfy = join(TEST_HOME, 'fake-comfyui')
+mkdirSync(fakeLocal, { recursive: true }); mkdirSync(fakeComfy, { recursive: true })
 writeFileSync(join(PROFILE, 'cordis.patch.yml'), [
   '- id: local-resource-console',
   '  config:',
   '    declaredCapabilities:',
-  '      - local_llm',
-  '      - comfyui',
+  '      - id: local_llm',
+  `        appPath: ${JSON.stringify(fakeLocal)}`,
+  '      - id: comfyui',
+  `        appPath: ${JSON.stringify(fakeComfy)}`,
   '    autoProbe: true',
   '    suspendOnConflict: true',
   '    probeTimeoutMs: 400',

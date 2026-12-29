@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.9.0 - 2026-12-29
+
+用户强调：本插件应保持**通用**——定位是 dsh 客户端里因本机性能/资源不足而做的妥协协调层，保障用户定义的任务稳定达成目标；检查并清除代码与文案里写死的具体软件/任务/本机配置。
+
+- **能力登记通用化**（`lib/registry.js`）：内置模板不再含任何本机路径、Strata 文案、机型阈值（原 47000/9500、26000/8000、4000/5000 全部归零，改为按能力声明配置）；移除 `strata` 专用模板与中文关键词→固定能力的 `ALIASES` 映射（例如“训练”不再被强行映射到 `lora_training`）；任意自定义 id 原样保留并可用；仅保留 `local_llm`/`comfyui`/`lora_training` 三个可选示例模板（通用 label + 常见端口约定）。
+- **移除固定流程模板**（`lib/workflow.js` / `tools.js`）：删除按目标关键词推断的 `inferCapabilities`/`stepBlueprint`（本地模型→出图→LoRA 等）。`lrc_plan_workflow` 必须由会话侧 AI 给出 `steps`；不传 steps 返回空工作流与“请动态编排”的边界，不再套固定模板。`steps` 新增 `resumeCommand` 模板字段。
+- **策略/工具说明/面板文案通用化**：`policyText`、`injectionText`、全部 `lrc_*` 工具描述与返回提示、dashboard 的运行/暂停/阻塞/能力提示全部去掉 Strata/ComfyUI/LoRA/训练/游戏/musubi/1234 等写死内容，改为按“已登记能力/互斥组/让位能力”动态表述；系统提示明确“不限定具体软件、能力或任务类型”。
+- **失败分类建议通用化**：`classifyFailure` 各类 advice 不再点名具体产品，改为通用处置步骤（仍识别 OOM/连接被拒/权限/路径/输入校验/参数/权重不匹配/中断等类别）。
+- **引擎通用化**：`_cmdArray` 的 `bash` 解析不再写死 `D:/Program Files/Git/...`，改为 `LRC_BASH_PATH` → PATH → 系统环境变量推导；新增 `pause.builtinAdapters` 开关（false 关闭全部内置续跑适配器，通用任务用 `resumeCommand` 模板）；提示/消息文案去掉对特定产品与“训练/游戏”的假设。
+- **默认配置模板通用化**（`cordis.patch.yml`）：删除本机路径 candidates（`D:/model/...`、`D:/Program Files...` 等）与项目阈值说明；完整说明通用字段（paths/ports/healthUrls/stopCommand/startCommand/runCommand/resumeCommand/requiredFreeRamMb/freedRamMb/sessionDependency/group 等），本机专属配置全部放 profile 的 `declaredCapabilities`。
+- **本机 profile 迁移**：把原内置默认里的本机路径/端口/阈值（1234、`D:/model/Strata-*`、`D:/Program Files (x86)/comfyui`、47000/9500、26000/8000、4000/5000）显式写进当前 profile 的 `declaredCapabilities`，行为不变。
+- **测试**：改为显式动态 steps 与显式能力路径/阈值；新增“不带 steps 返回动态编排边界”“自定义能力 id（`custom_video_tool`）可声明并编排”“策略文案不含特定软件名”等回归；e2e 用隔离临时能力目录与 18791 mock 端口（避开面板端口）；`selftest` 146/146、`selfcheck` 25/25、`e2e-dsh` 7/7。
+
+
 ## 1.8.3 - 2026-12-29
 
 修复真实事故（10:03）：子智能体会话 `54857123` 在 `turn/end` 正式委托 `job-my82azla-4vv` 后立刻结束，插件 2ms 后就停掉 Strata；160ms 后 dsh 把「子智能体已完成」通知注入父会话并触发新一轮（模型请求），父会话 5 次重试全部 `ECONNREFUSED` → 整轮失败；任务结束唤醒又发往已结束的子智能体会话，报「Agent 不在线」，主会话拿不到 job 结果。

@@ -1,6 +1,6 @@
 /** 极简 OpenAI 兼容 mock LLM：首轮要求调用 lrc_status 工具，收到工具结果后给出最终文本。
  * 用于在不占 GPU、不启动真实模型的前提下，验证 dsh 插件工具注册与端到端调用链路。
- * 用法：node test/mock-llm.mjs [port]   （默认 8791）
+ * 用法：node test/mock-llm.mjs [port]   （默认 18791）
  */
 import http from 'node:http'
 import { fileURLToPath } from 'node:url'
@@ -92,6 +92,6 @@ export function createMockLlm() {
 
 const isMain = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]
 if (isMain) {
-  const port = Number(process.argv[2] || process.env.MOCK_LLM_PORT || 8791)
+  const port = Number(process.argv[2] || process.env.MOCK_LLM_PORT || 18791)
   createMockLlm().listen(port, '127.0.0.1', () => console.log(`mock-llm listening http://127.0.0.1:${port}/v1`))
 }
