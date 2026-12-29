@@ -1138,6 +1138,58 @@ try {
   check('失败分类：输入/工作流参数校验错误（如模型文件名不在可用列表）归为 config 并给通用建议',
     (() => { const c = classifyFailure('HTTP 400 prompt_outputs_failed_validation value_not_in_list clip_name'); return c.kind === 'config' && /可用列表|工作流参数/.test(c.advice ?? '') })(), '')
   rmSync(dirS, { recursive: true, force: true })
+
+  // ---------- 22. 1.9.1：startCommand 启动守护进程后持有 stdio 管道不卡死 + 重启失败自动重试 ----------
+  const dirG = mkdtempSync(join(tmpdir(), 'lrc-spawngrace-'))
+  const rigG = makeCtx()
+  apply(rigG.ctx, { dataDir: dirG, declaredCapabilities: [], autoProbe: false, probeTimeoutMs: 40, dashboard: { enabled: false } })
+  // 模拟 startCommand 启动后台守护进程后主脚本退出、但孙进程仍持有 stdout/stderr 管道（Windows cmd `start /b`）
+  const bgBat = join(dirG, 'bg-holder.cmd')
+  writeFileSync(bgBat, `@echo off\r\nstart /b "" "${process.execPath}" -e "setTimeout(function(){},2500)"\r\n`, 'utf8')
+  const tg0 = Date.now()
+  const rG = await rigG.ctx.__lrc._spawnStage(['cmd.exe', '/c', bgBat], { timeoutSec: 10, logFile: join(dirG, 'grandchild.log') })
+  const elapsedG = Date.now() - tg0
+  check('1.9.1 主进程退出后不因后台孙进程持有 stdio 管道而卡住（600ms 收尾退出）',
+    rG.code === 0 && elapsedG >= 400 && elapsedG < 2000 && rG.stdioHeldByChild === true,
+    `code=${rG.code} elapsed=${elapsedG}ms stdioHeld=${Boolean(rG.stdioHeldByChild)}`)
+  rmSync(dirG, { recursive: true, force: true })
+
+  const dirR2 = mkdtempSync(join(tmpdir(), 'lrc-restart-retry-'))
+  const stopR2 = join(dirR2, 'stop.flag')
+  const upR2 = join(dirR2, 'up.flag')
+  const failR2 = join(dirR2, 'fail.flag')
+  const proberR2 = {
+    exists: () => true, isDir: () => true,
+    tcp: async (p) => (Number(p) === 7777 ? (!existsSync(stopR2) || existsSync(upR2)) : false),
+    http: async () => ({ ok: false, status: 0 }),
+  }
+  const startScriptR2 = "const fs=require('fs'); if(!fs.existsSync(process.argv[1])){fs.writeFileSync(process.argv[1],'1'); process.exit(1)} fs.writeFileSync(process.argv[2],'1'); process.exit(0)"
+  const rigR2 = makeCtx()
+  apply(rigR2.ctx, {
+    dataDir: dirR2, dashboard: { enabled: false },
+    declaredCapabilities: [
+      { id: 'svc_local', kind: 'llm', paths: [dirR2], ports: [7777], freedRamMb: 1000,
+        stopCommand: [process.execPath, '-e', "require('fs').writeFileSync(process.argv[1],'1')", stopR2],
+        startCommand: [process.execPath, '-e', startScriptR2, failR2, upR2] },
+      { id: 'job_runner', appPath: dirR2, runCommand: [process.execPath, '-e', 'process.exit(0)'], requiredFreeRamMb: 0 },
+    ],
+    autoProbe: true, probeTimeoutMs: 40, __prober: proberR2,
+    __resourcesProvider: async () => ({ totalRamMb: 65536, freeRamMb: 50000, gpuFreeMb: 12000 }),
+    delegate: { fallbackMs: 30, settleMs: 0, stopWaitSec: 0.1, startTimeoutSec: 5, readyTimeoutSec: 0.25, restoreRetries: 1, restoreRetryDelaySec: 0.5, stopTimeoutSec: 10, runTimeoutSec: 10 },
+  })
+  await tick(100)
+  const TR2 = rigR2.tools
+  const pR2 = await TR2.get('lrc_plan_workflow').execute({ goal: '重启重试测试', steps: [{ title: '执行', capability: 'job_runner', phase: 'smoke' }], skipSmoke: true }, { agent: { id: 'sess-R2' } })
+  const dR2 = await TR2.get('lrc_delegate').execute({ workflowId: pR2.data.workflowId, stepId: 's1' }, { agent: { id: 'sess-R2' } })
+  const jR2id = dR2.data.jobId
+  rigR2.ctx.__lrc.notifyTurnEnd('sess-R2')
+  const doneR2 = await waitFor(() => { const j = rigR2.ctx.__lrc.state.jobs[jR2id]; return j && (j.status === 'succeeded' || j.status === 'failed') }, 9000, 60)
+  const jR2 = rigR2.ctx.__lrc.state.jobs[jR2id] ?? {}
+  check('1.9.1 重启首次失败（exit 1 未就绪）自动重试并最终就绪，job 成功',
+    Boolean(doneR2) && jR2.status === 'succeeded' && (jR2.restarts ?? []).length === 2 && jR2.restarts[0].healthy === false && jR2.restarts[1].healthy === true &&
+    (jR2.warnings ?? []).some((x) => /第 1 次重启未就绪.*重试/.test(x)) && !(jR2.warnings ?? []).some((x) => /已尝试 2 次/.test(x)),
+    `status=${jR2.status} restarts=${JSON.stringify((jR2.restarts ?? []).map((r) => [r.code, r.healthy, r.attempt]))} warns=${JSON.stringify(jR2.warnings)}`)
+  rmSync(dirR2, { recursive: true, force: true })
   process.env.LRC_NO_DASHBOARD = '1'
   rmSync(dir6, { recursive: true, force: true })
 } finally {

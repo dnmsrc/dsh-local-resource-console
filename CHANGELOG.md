@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.9.1 - 2026-12-29
+
+修复真实事故（19:41）：任务 `job-my8m56k4-aeq`（dfaces_mining，exit 0 / 824s）成功结束，但恢复阶段重启 `local_llm`（Strata）返回 code=1、`start.local_llm.log` 为空、端口 1234 未开放；插件仍唤醒会话，会话模型请求 5 次 `ECONNREFUSED` 后整轮失败，工作流 s2 停在 running。
+
+- **根因**：`_spawnStage` 只等 `close` 事件（要求 stdout/stderr 管道全部关闭）。`start_strata.ps1` 通过 `SC117-启动.bat` 后台启动守护进程，Windows 下后台 cmd 孙进程会继承并一直持有 stdio 管道（且批处理结尾有 `pause`），主 PowerShell 5s 即退出但 `close` 永不触发 → 卡到 `startTimeoutSec`（180s）后被杀，被误判为 `startCommand` 失败（exit 1）；随后 `_waitHealthy` 再等 180s，会话唤醒时 Strata 未运行 → 本轮 `ECONNREFUSED`。
+- **修复 `_spawnStage`**：主进程 `exit` 后最多等 600ms 让输出收尾，然后主动销毁 stdio 流并结束本阶段（记录 `stdioHeldByChild`）；超时杀进程树后 3s 仍未关闭也强制收尾并返回 `timedOut`。后台服务/守护进程再持有管道也不会拖死启动阶段（通用修复，适用于任意 startCommand）。
+- **重启失败自动重试**：`delegate.restoreRetries`（默认 1，即最多 2 次；`restoreRetryDelaySec` 默认 2s）。重启后未就绪自动重跑 startCommand 并再次等待健康（每次记录 attempt，日志分文件 `...start.<cap>.tryN.log`）；仍失败才写警告并带明确原因（超时/退出码/端口未开放）。
+- 测试新增两项回归：`1.9.1 主进程退出后不因后台孙进程持有 stdio 管道卡住`、`1.9.1 重启首次失败自动重试并最终就绪`；`selftest` 148/148。
+
+
 ## 1.9.0 - 2026-12-29
 
 用户强调：本插件应保持**通用**——定位是 dsh 客户端里因本机性能/资源不足而做的妥协协调层，保障用户定义的任务稳定达成目标；检查并清除代码与文案里写死的具体软件/任务/本机配置。
