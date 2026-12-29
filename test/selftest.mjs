@@ -1031,6 +1031,27 @@ try {
   await dashD.close()
   rmSync(dirD, { recursive: true, force: true })
 
+  // 20e. 1.8.1：启动时已有 paused 任务 → auto 模式也启动面板（恢复按钮可达，不依赖会话 AI/本地模型在线）；空闲残留仍不启动
+  process.env.LRC_NO_DASHBOARD = '1'
+  process.env.LRC_NO_BROWSER_OPEN = '1'
+  const dirE = mkdtempSync(join(tmpdir(), 'lrc-pausedboot-'))
+  const nowE = new Date().toISOString()
+  writeFileSync(join(dirE, 'state.json'), JSON.stringify({
+    leases: {}, waiters: [], sessions: {},
+    workflows: { wfE: { id: 'wfE', goal: '暂停后重启恢复测试', status: 'paused', updatedAt: nowE, nextStepId: 's1', boundaries: [], gate: null, steps: [{ id: 's1', title: '训练', capability: 'lora_training', phase: 'main', status: 'paused', feasible: true, dependsOn: [] }] } },
+    jobs: { jobE: { id: 'jobE', workflowId: 'wfE', stepId: 's1', capability: 'lora_training', status: 'paused', createdAt: nowE, pausedAt: nowE, progressTotal: 100, pause: { reason: 'test', queued: false, progress: { current: 40, total: 100 }, checkpoint: { kind: 'weights', path: 'C:/x/e-000004.safetensors', steps: 40 } } } },
+  }), 'utf8')
+  delete process.env.LRC_NO_DASHBOARD
+  const rigE = makeCtx()
+  apply(rigE.ctx, { dataDir: dirE, declaredCapabilities: [], autoProbe: false, probeTimeoutMs: 40, dashboard: { port: 0, enabled: 'auto', autoOpen: false } })
+  const dashE = await rigE.ctx.__lrc.dashboardReady
+  await tick(60)
+  const ovE = await collectOverview(rigE.ctx.__lrc, { version: '1.8.1-test' })
+  check('1.8.1 启动时已有 paused 任务：auto 模式启动面板（可点恢复），概览 verdict=paused',
+    Boolean(dashE?.url) && ovE.verdict === 'paused' && ovE.controls?.canResume === true && ovE.controls?.pausedJobId === 'jobE',
+    `${dashE?.url ?? 'null'} | ${ovE.verdict} | canResume=${ovE.controls?.canResume}`)
+  await dashE?.close?.()
+  rmSync(dirE, { recursive: true, force: true })
   process.env.LRC_NO_DASHBOARD = '1'
   rmSync(dir6, { recursive: true, force: true })
 } finally {
