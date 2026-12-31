@@ -344,7 +344,7 @@ try {
     probeTimeoutMs: 40,
     __prober: prober4,
     __resourcesProvider: async () => ({ totalRamMb: 65536, freeRamMb: 50000, gpuFreeMb: 12000 }),
-    delegate: { fallbackMs: 60, stopWaitSec: 0.1, readyTimeoutSec: 0.6, stopTimeoutSec: 15, startTimeoutSec: 15, runTimeoutSec: 15 },
+    delegate: { fallbackMs: 60, injectOnFinish: true, stopWaitSec: 0.1, readyTimeoutSec: 0.6, stopTimeoutSec: 15, startTimeoutSec: 15, runTimeoutSec: 15 },
   })
   await tick(150)
   const T4 = rig4.tools
@@ -661,7 +661,7 @@ try {
     ],
     autoProbe: true, probeTimeoutMs: 40, __prober: prober9,
     __resourcesProvider: async () => ({ totalRamMb: 65536, freeRamMb: 50000, gpuFreeMb: 12000 }),
-    delegate: { fallbackMs: 40, busyPollMs: 40, maxBusyWaitSec: 5, stopWaitSec: 0.1, readyTimeoutSec: 0.5, stopTimeoutSec: 10, startTimeoutSec: 10, runTimeoutSec: 10 },
+    delegate: { fallbackMs: 40, busyPollMs: 40, maxBusyWaitSec: 5, injectOnFinish: true, stopWaitSec: 0.1, readyTimeoutSec: 0.5, stopTimeoutSec: 10, startTimeoutSec: 10, runTimeoutSec: 10 },
   })
   await tick(120)
   const T9 = rig9.tools
@@ -1001,7 +1001,7 @@ try {
     ],
     autoProbe: true, probeTimeoutMs: 40, __prober: realProberQ,
     __resourcesProvider: async () => ({ totalRamMb: 65536, freeRamMb: 50000, gpuFreeMb: 12000, gpuTotalMb: 12282 }),
-    delegate: { fallbackMs: 30, stopWaitSec: 0.5, readyTimeoutSec: 0.3, stopTimeoutSec: 10, startTimeoutSec: 10, runTimeoutSec: 20 },
+    delegate: { fallbackMs: 30, injectOnFinish: true, stopWaitSec: 0.5, readyTimeoutSec: 0.3, stopTimeoutSec: 10, startTimeoutSec: 10, runTimeoutSec: 20 },
   })
   await tick(150)
   const cQ = rigQ.ctx.__lrc
@@ -1117,7 +1117,7 @@ try {
     ],
     autoProbe: true, probeTimeoutMs: 40, __prober: proberS,
     __resourcesProvider: async () => ({ totalRamMb: 65536, freeRamMb: 50000, gpuFreeMb: 12000 }),
-    delegate: { fallbackMs: 2000, settleMs: 140, busyPollMs: 30, maxBusyWaitSec: 5, stopWaitSec: 0.1, readyTimeoutSec: 0.5, stopTimeoutSec: 10, startTimeoutSec: 10, runTimeoutSec: 10 },
+    delegate: { fallbackMs: 2000, settleMs: 140, busyPollMs: 30, maxBusyWaitSec: 5, injectOnFinish: true, stopWaitSec: 0.1, readyTimeoutSec: 0.5, stopTimeoutSec: 10, startTimeoutSec: 10, runTimeoutSec: 10 },
   })
   await tick(100)
   const TS = rigS.tools
@@ -1233,49 +1233,52 @@ try {
     `status=${jR2.status} restarts=${JSON.stringify((jR2.restarts ?? []).map((r) => [r.code, r.healthy, r.attempt]))} warns=${JSON.stringify(jR2.warnings)}`)
   rmSync(dirR2, { recursive: true, force: true })
 
-  // ---------- 22b. 1.10.1：任务结束通知默认 inject（不自动开启新一轮）；文案明确不要自动重试；wakeOnFinish 可显式恢复自动唤醒 ----------
-  const dirW = mkdtempSync(join(tmpdir(), 'lrc-notify-'))
-  const rigW = makeCtx()
-  const agentW = makeAgent('sess-W'); rigW.agents.set('sess-W', agentW)
-  apply(rigW.ctx, {
-    dataDir: dirW, dashboard: { enabled: false },
-    declaredCapabilities: [{ id: 'job_w', appPath: dirW, runCommand: [process.execPath, '-e', 'process.exit(0)'] }],
-    autoProbe: true, probeTimeoutMs: 40, __prober: OFFLINE_PROBER,
-    __resourcesProvider: async () => ({ totalRamMb: 65536, freeRamMb: 60000, gpuFreeMb: 12000 }),
-    delegate: { fallbackMs: 20, settleMs: 0, stopWaitSec: 0.1, stopTimeoutSec: 5, startTimeoutSec: 5, runTimeoutSec: 5 },
-  })
-  await tick(100)
-  const TW = rigW.tools
-  const pW = await TW.get('lrc_plan_workflow').execute({ goal: '通知文案测试', steps: [{ title: '冒烟', capability: 'job_w', phase: 'smoke' }], skipSmoke: true }, { agent: { id: 'sess-W' } })
-  const dW = await TW.get('lrc_delegate').execute({ workflowId: pW.data.workflowId, stepId: 's1' }, { agent: { id: 'sess-W' } })
-  rigW.ctx.__lrc.notifyTurnEnd('sess-W')
-  const doneW = await waitFor(() => { const j = rigW.ctx.__lrc.state.jobs[dW.data.jobId]; return j && (j.status === 'succeeded' || j.status === 'failed') }, 6000, 40)
-  const jW = rigW.ctx.__lrc.state.jobs[dW.data.jobId] ?? {}
-  const noteW = agentW.injected.at(-1)?.content?.[0]?.text ?? ''
-  check('1.10.1 任务结束通知是系统通知/不自动继续：inject 送达且不 steer；文案含“不是用户指令/不要自动重试/不要自动进入下一步”',
-    Boolean(doneW) && jW.status === 'succeeded' && jW.wakeMode === 'inject' && jW.wakeOk === true && agentW.steered.length === 0 && /委托任务已结束/.test(noteW) && /不是用户指令/.test(noteW) && /不要自动重试/.test(noteW) && /自动进入下一步/.test(noteW),
-    `mode=${jW.wakeMode} ok=${jW.wakeOk} steered=${agentW.steered.length} note=${noteW.slice(-120)}`)
-  // 显式 wakeOnFinish:true 才恢复自动唤醒（steer）
-  const dirW2 = mkdtempSync(join(tmpdir(), 'lrc-notify2-'))
-  const rigW2 = makeCtx()
-  const agentW2 = makeAgent('sess-W2'); rigW2.agents.set('sess-W2', agentW2)
-  apply(rigW2.ctx, {
-    dataDir: dirW2, dashboard: { enabled: false },
-    declaredCapabilities: [{ id: 'job_w2', appPath: dirW2, runCommand: [process.execPath, '-e', 'process.exit(0)'] }],
-    autoProbe: true, probeTimeoutMs: 40, __prober: OFFLINE_PROBER,
-    __resourcesProvider: async () => ({ totalRamMb: 65536, freeRamMb: 60000, gpuFreeMb: 12000 }),
-    delegate: { fallbackMs: 20, settleMs: 0, wakeOnFinish: true, stopWaitSec: 0.1, stopTimeoutSec: 5, startTimeoutSec: 5, runTimeoutSec: 5 },
-  })
-  await tick(100)
-  const pW2 = await rigW2.tools.get('lrc_plan_workflow').execute({ goal: '显式唤醒测试', steps: [{ title: '冒烟', capability: 'job_w2', phase: 'smoke' }], skipSmoke: true }, { agent: { id: 'sess-W2' } })
-  const dW2 = await rigW2.tools.get('lrc_delegate').execute({ workflowId: pW2.data.workflowId, stepId: 's1' }, { agent: { id: 'sess-W2' } })
-  rigW2.ctx.__lrc.notifyTurnEnd('sess-W2')
-  const doneW2 = await waitFor(() => { const j = rigW2.ctx.__lrc.state.jobs[dW2.data.jobId]; return j && (j.status === 'succeeded' || j.status === 'failed') }, 6000, 40)
-  const jW2 = rigW2.ctx.__lrc.state.jobs[dW2.data.jobId] ?? {}
-  check('1.10.1 delegate.wakeOnFinish:true 才用 steer 自动唤醒会话（显式配置）',
-    Boolean(doneW2) && jW2.status === 'succeeded' && jW2.wakeMode === 'wake' && agentW2.steered.some((m) => /委托任务已结束/.test(m.content?.[0]?.text ?? '')),
-    `mode=${jW2.wakeMode} steered=${agentW2.steered.length}`)
-  rmSync(dirW, { recursive: true, force: true }); rmSync(dirW2, { recursive: true, force: true })
+  // ---------- 22b. 1.10.2：任务结束默认完全静默（不 inject 不 steer）；显式 injectOnFinish / wakeOnFinish 才通知 ----------
+  const mkNotifyRig = (suffix, extraDelegate = {}) => {
+    const dir = mkdtempSync(join(tmpdir(), `lrc-notify-${suffix}-`))
+    const rig = makeCtx()
+    const agent = makeAgent(`sess-${suffix}`); rig.agents.set(`sess-${suffix}`, agent)
+    apply(rig.ctx, {
+      dataDir: dir, dashboard: { enabled: false },
+      declaredCapabilities: [{ id: 'job_w', appPath: dir, runCommand: [process.execPath, '-e', 'process.exit(0)'] }],
+      autoProbe: true, probeTimeoutMs: 40, __prober: OFFLINE_PROBER,
+      __resourcesProvider: async () => ({ totalRamMb: 65536, freeRamMb: 60000, gpuFreeMb: 12000 }),
+      delegate: { fallbackMs: 20, settleMs: 0, stopWaitSec: 0.1, stopTimeoutSec: 5, startTimeoutSec: 5, runTimeoutSec: 5, ...extraDelegate },
+    })
+    return { dir, rig, agent, sid: `sess-${suffix}` }
+  }
+  const runNotify = async ({ rig, sid }) => {
+    await tick(100)
+    const p = await rig.tools.get('lrc_plan_workflow').execute({ goal: '通知测试', steps: [{ title: '冒烟', capability: 'job_w', phase: 'smoke' }], skipSmoke: true }, { agent: { id: sid } })
+    const d = await rig.tools.get('lrc_delegate').execute({ workflowId: p.data.workflowId, stepId: 's1' }, { agent: { id: sid } })
+    rig.ctx.__lrc.notifyTurnEnd(sid)
+    const done = await waitFor(() => { const j = rig.ctx.__lrc.state.jobs[d.data.jobId]; return j && (j.status === 'succeeded' || j.status === 'failed') }, 6000, 40)
+    return { done: Boolean(done), job: rig.ctx.__lrc.state.jobs[d.data.jobId] ?? {} }
+  }
+
+  const rW = mkNotifyRig('W')
+  const outW = await runNotify(rW)
+  check('1.10.2 任务结束默认完全静默：不 inject 对话气泡、不 steer 开新一轮（结果只写状态/面板）',
+    outW.done && outW.job.status === 'succeeded' && outW.job.wakeMode === 'silent' && outW.job.wakeOk === null &&
+    rW.agent.injected.length === 0 && rW.agent.steered.length === 0,
+    `mode=${outW.job.wakeMode} ok=${outW.job.wakeOk} injected=${rW.agent.injected.length} steered=${rW.agent.steered.length}`)
+  rmSync(rW.dir, { recursive: true, force: true })
+
+  const rW1 = mkNotifyRig('W1', { injectOnFinish: true })
+  const outW1 = await runNotify(rW1)
+  const noteW = rW1.agent.injected.at(-1)?.content?.[0]?.text ?? ''
+  check('1.10.2 显式 injectOnFinish:true 才注入通知（不 steer）；文案含“不是用户指令/不要自动重试/自动进入下一步”',
+    outW1.done && outW1.job.wakeMode === 'inject' && outW1.job.wakeOk === true && rW1.agent.steered.length === 0 &&
+    /委托任务已结束/.test(noteW) && /不是用户指令/.test(noteW) && /不要自动重试/.test(noteW) && /自动进入下一步/.test(noteW),
+    `mode=${outW1.job.wakeMode} steered=${rW1.agent.steered.length} note=${noteW.slice(-100)}`)
+  rmSync(rW1.dir, { recursive: true, force: true })
+
+  const rW2 = mkNotifyRig('W2', { wakeOnFinish: true })
+  const outW2 = await runNotify(rW2)
+  check('1.10.2 显式 wakeOnFinish:true 才用 steer 自动唤醒会话',
+    outW2.done && outW2.job.wakeMode === 'wake' && rW2.agent.steered.some((m) => /委托任务已结束/.test(m.content?.[0]?.text ?? '')) && rW2.agent.injected.length === 0,
+    `mode=${outW2.job.wakeMode} steered=${rW2.agent.steered.length}`)
+  rmSync(rW2.dir, { recursive: true, force: true })
 
   // ---------- 23. 1.10.0：会话隔离——每个会话的编排/任务互相独立，不能跨会话查看/修改/委托/释放/暂停/恢复 ----------
   const dirIso = mkdtempSync(join(tmpdir(), 'lrc-isolation-'))

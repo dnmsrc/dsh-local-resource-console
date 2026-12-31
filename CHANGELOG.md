@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.10.2 - 2026-12-31
+
+修复 1.10.1 的“又复现”：任务结束改为 `agent.inject` 后虽然不再自动开启新一轮模型请求，但 dsh 仍会把注入的 user 消息在**用户下次发消息时显示成对话气泡**（会话日志：job 17:23:23 结束，注入消息直到 18:10:40 用户发「开始」时才以 user/message 出现在历史里，紧挨在「开始」上方），用户看起来仍然像“插件自动发了消息”。
+
+- **任务结束默认完全静默**：`_runJob` 终态默认不再调用 `steer/followup`，也不再 `inject`；结果只写入 state（job 状态/exitCode/rootCause、failed 时自动更新 step+boundaries、succeeded 保持 step running）与状态面板，不会往对话里插任何气泡。`job.wakeMode = 'silent'`、`wakeOk = null`。
+- 显式通知改为两个 opt-in 配置：`delegate.injectOnFinish: true`（仅 `agent.inject` 追加上下文，不自动开新一轮；会在下次对话显示为用户气泡）、`delegate.wakeOnFinish: true`（`steer/followup` 自动唤醒，旧行为）；默认都为 false。资源冲突/挂起恢复的 `_wake` 仍用 steer 自动继续（属会话挂起后的恢复）。
+- **系统提示规则 8 更新**：委托任务结束默认不发消息；每次用户发来新消息时，若本会话之前有委托/恢复任务在运行或不确定是否结束，**先调用 `lrc_status` 查看结果并主动向用户汇报**，等用户明确指示后再更新步骤/继续/重试。
+- 测试更新：默认静默（无 inject、无 steer）、`injectOnFinish:true` 才 inject 且不 steer、`wakeOnFinish:true` 才 steer；相关注入断言改为显式开启该选项。`selftest 163/163`、`selfcheck 25/25`、`e2e-dsh 7/7`。
+
+
 ## 1.10.1 - 2026-12-31
 
 修复用户反馈「没让它继续自动编排工作流，却还是自动触发了」：查 dsh 会话日志（session-a5337ec4，16:29–16:40）确认——不是插件自身在编排，而是**会话侧 AI 在收到插件“委托任务已结束”通知后自行复位重试**；插件侧的两处设计放大了该行为：
