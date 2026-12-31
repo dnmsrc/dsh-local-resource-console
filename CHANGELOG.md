@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.10.4 - 2026-12-31
+
+修复用户反馈：暂停 LoRA 训练后让 AI 继续，结果**从头重跑**且该轮会话 `ECONNREFUSED` 处理失败。查 D:/tmp/dsh 会话日志与 ai-toolkit 源码，两个插件问题叠加：
+
+1. **暂停时找不到 ai-toolkit 检查点**（根因）：s3 用 `python run.py <config.yaml>` 启动 ai-toolkit，权重/优化器/步数在 YAML 配置与 `output/<name>/` 目录（`shihan_krea2_v11_main_000000600.safetensors` + `optimizer.pt`，元数据 `training_info.step=600`），而 `discoverCheckpoint` 只认 musubi 的 `--output_dir/--output_name/--resume` 命令行参数 → 暂停时报告“未找到可用检查点，恢复会从头重跑”（实际有 200/400/600 步检查点与 optimizer），AI 信以为真把旧输出目录改名为 `shihan_krea2_v11_main_oldprompt` 后从 0 恢复。
+2. **`lrc_resume_task` 在调用回合立刻启动任务**：`resumePausedJob` 直接 `_runJob`，没有像 `lrc_delegate` 那样等 Agent idle + 安静窗口；AI 在 21:38 的回合里调用恢复后，插件立刻停掉 Strata 跑训练 → 该回合在 21:40:59 报 `Connection error: AggregateError (ECONNREFUSED)`。
+3. 另：AI 调 `lrc_resume_task` 前调用的 `job_kill` 不认识插件暂停的 job（无影响）。
+
+修复：
+
+- **`lib/resume.js` 增加「配置文件驱动训练器」适配（ai-toolkit 风格 `run.py <config.yaml>`）**：
+  - `readAiToolkitConfig()` 只读解析 YAML 中 `config.name` / `process[].training_folder` / `train.steps` / `save_every` / `sample_every`；支持 `_000000600.safetensors` 9 位步数命名与 `training_info:{step,epoch}` 元数据（兼容原 `ss_steps/ss_epoch`）；`readAiToolkitConfig` / 检查点发现 / 续跑规划均可在绝对或相对 config 路径下工作。
+  - `buildResumePlan` 新增 `strategy:'native'`（ai-toolkit 原生续跑）：**命令不变、输出目录不变**，启动时 ai-toolkit 自动加载最新检查点 + `optimizer.pt`，从 `training_info.step` 继续到 `train.steps`；`progressBase=0`（ai-toolkit 进度条本身是绝对步数），额外返回 `resumedFrom`/`resumedFromStep` 用于文案。musubi 的 state/weights 策略保持不变。
+- **`lib/engine.js` 恢复流程**：
+  - `resumePausedJob`：暂停记录里检查点为空/未识别时（旧版本暂停的 job 或暂停后才把备份检查点放回输出目录），恢复前重新 `discoverCheckpoint` 一次并用新结果规划；通过 `cwd` 传给 `buildResumePlan`。
+  - **恢复的任务改为等本轮结束 + 所有在线 Agent 空闲 + `delegate.settleMs` 安静窗口后再真正启动**（复用 `_armAfterTurn`/`_afterTurnTick`），不再在 `lrc_resume_task` 调用回合立刻停让位能力 → 避免本会话模型 `ECONNREFUSED`；面板/无会话上下文的恢复同样延迟 `fallbackMs` 后启动。
+  - `resumePlan`/返回值新增 `resumedFromStep`；面板进度提示「第 N 次恢复续跑（从第 600/6000 步继续，续跑方式 native）」；`lrc_resume_task` 文案显示原生续跑说明。
+- **测试**：新增 ai-toolkit 配置解析/检查点发现/原生续跑规划回归；新增「Agent running 时 lrc_resume_task 保持 queued、不执行命令，idle 后才启动成功」回归；`selftest 166/166`、`selfcheck 25/25`、`e2e-dsh 7/7`。
+- **本次事故现场处置（已做）**：暂停了 21:40 从 0 重跑的任务 `job-mybhjsk4-uqm`（只跑到第 1 步）；把 `_oldprompt` 里的第 600 步检查点 `shihan_krea2_v11_main_000000600.safetensors` 与 `optimizer.pt` 复制回 `output/shihan_krea2_v11_main/`（保留原备份，`config.yaml` 已是补了「10岁」的新 prompt）。重启 dsh 加载 1.10.4 后，恢复该暂停 s3 将从第 600 步（约 600/6000）原生续跑并自动加载优化器；第 600 步预览会在恢复时按新 prompt 重新采样，200/400 步旧预览需另行按保存的检查点重采。
+
+
 ## 1.10.3 - 2026-12-31
 
 修复 1.10.2 矫枉过正导致的“s2 成功后整条工作流直接中断”：`job-mybenb2c-qju`（wf-mybci03h s2 零 LoRA 基模 A 图）18:39:00 成功（exit 0 / 1555s），但因 1.10.2 任务结束完全静默，会话 AI 没被唤醒去把 s2 标 done / 委托 s3，工作流停在 s2 running、s3 pending；同时面板红字误报“疑似会话中断：步骤 s2 停在 running，但没有任何租约或委托任务”。

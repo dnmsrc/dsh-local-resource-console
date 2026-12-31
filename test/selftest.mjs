@@ -7,7 +7,7 @@ import netMod from 'node:net'
 import { spawn, spawnSync } from 'node:child_process'
 import { apply } from '../lib/index.js'
 import { classifyFailure, extractFailureCause } from '../lib/workflow.js'
-import { adjustInitialResumeCommand, augmentCheckpointArgs, buildResumePlan, commandText, discoverCheckpoint, parseLastProgress, readSafetensorsMeta } from '../lib/resume.js'
+import { adjustInitialResumeCommand, augmentCheckpointArgs, buildResumePlan, commandText, discoverCheckpoint, parseLastProgress, readAiToolkitConfig, readSafetensorsMeta } from '../lib/resume.js'
 
 // 单测默认不启动状态面板/不弹浏览器（第 15 段单独测面板）；全程禁止真的拉起系统浏览器
 process.env.LRC_NO_DASHBOARD = '1'
@@ -1154,6 +1154,53 @@ try {
   check('失败分类：输入/工作流参数校验错误（如模型文件名不在可用列表）归为 config 并给通用建议',
     (() => { const c = classifyFailure('HTTP 400 prompt_outputs_failed_validation value_not_in_list clip_name'); return c.kind === 'config' && /可用列表|工作流参数/.test(c.advice ?? '') })(), '')
   rmSync(dirS, { recursive: true, force: true })
+
+  // ---------- 20e. 1.10.4：ai-toolkit（run.py + YAML 配置）检查点发现 + 原生续跑；恢复任务等会话空闲后再启动 ----------
+  const dirA = mkdtempSync(join(tmpdir(), 'lrc-aitk-'))
+  const runDirA = join(dirA, 'output', 'demo_v12'); mkdirSync(runDirA, { recursive: true })
+  const cfgA = join(dirA, 'train.yaml')
+  writeFileSync(cfgA, ['job: extension', 'config:', '  name: "demo_v12"', '  process:', '    - type: sd_trainer', '      training_folder: "output"', '      train:', '        steps: 500', '      save:', '        save_every: 200', '      sample:', '        sample_every: 200', ''].join(String.fromCharCode(10)), 'utf8')
+  writeFileSync(join(dirA, 'run.py'), '', 'utf8')
+  const ckA = join(runDirA, 'demo_v12_000000200.safetensors')
+  writeFakeCkpt(ckA, { training_info: JSON.stringify({ step: 200, epoch: 4 }) })
+  const cmdA = [process.execPath, join(dirA, 'run.py'), cfgA]
+  const cfgParsedA = readAiToolkitConfig(cmdA, dirA)
+  const ckFoundA = discoverCheckpoint({ command: cmdA, cwd: dirA, afterMs: 0, progress: { current: 250, total: 500 }, totalStepsHint: 500 })
+  const planA = buildResumePlan({ command: cmdA, cwd: dirA, checkpoint: ckFoundA, totalSteps: 500 })
+  check('1.10.4 ai-toolkit 配置解析 + 检查点发现（training_info.step=200）+ 原生续跑（命令不变/progressBase=0/resumedFrom=200）',
+    cfgParsedA?.name === 'demo_v12' && cfgParsedA?.totalSteps === 500 && ckFoundA.kind === 'weights' && ckFoundA.steps === 200 && ckFoundA.totalSteps === 500 &&
+    planA.strategy === 'native' && planA.progressBase === 0 && planA.resumedFrom === 200 && planA.remainingSteps === 300 && JSON.stringify(planA.command) === JSON.stringify(cmdA),
+    JSON.stringify({ cfg: cfgParsedA && { name: cfgParsedA.name, total: cfgParsedA.totalSteps }, ck: ckFoundA.kind + ':' + ckFoundA.steps, plan: planA.strategy + ':' + planA.progressBase + '/' + planA.resumedFrom }))
+  rmSync(dirA, { recursive: true, force: true })
+
+  // 恢复任务不在调用回合立刻启动：等本轮结束/所有 Agent 空闲 + 安静窗口（避免停本地模型让同一轮 ECONNREFUSED）
+  const dirRS = mkdtempSync(join(tmpdir(), 'lrc-resume-defer-'))
+  const runMarkRS = join(dirRS, 'run.txt')
+  const rigRS = makeCtx()
+  const agentRS = makeAgent('sess-RS'); agentRS.status = 'running'; rigRS.agents.set('sess-RS', agentRS)
+  apply(rigRS.ctx, {
+    dataDir: dirRS, dashboard: { enabled: false },
+    declaredCapabilities: [{ id: 'job_runner_rs', appPath: dirRS, runCommand: [process.execPath, '-e', `require('fs').writeFileSync(${JSON.stringify(runMarkRS)}, '1')`], requiredFreeRamMb: 0 }],
+    autoProbe: true, probeTimeoutMs: 40, __prober: OFFLINE_PROBER,
+    __resourcesProvider: async () => ({ totalRamMb: 65536, freeRamMb: 60000, gpuFreeMb: 12000 }),
+    delegate: { fallbackMs: 20, settleMs: 80, busyPollMs: 20, maxBusyWaitSec: 5, stopWaitSec: 0.1, stopTimeoutSec: 5, startTimeoutSec: 5, runTimeoutSec: 5 },
+  })
+  await tick(100)
+  const cRS = rigRS.ctx.__lrc; const nowRS = new Date().toISOString()
+  cRS.state.workflows['wf-rs'] = { id: 'wf-rs', goal: '恢复延迟测试', sessionId: 'sess-RS', dynamic: true, status: 'paused', updatedAt: nowRS, nextStepId: 's1', boundaries: [], gate: { required: false, status: 'not_required', done: 0, total: 0 }, steps: [{ id: 's1', title: '任务', capability: 'job_runner_rs', phase: 'main', status: 'paused', feasible: true, dependsOn: [] }] }
+  cRS.state.jobs['job-rs'] = { id: 'job-rs', workflowId: 'wf-rs', stepId: 's1', capability: 'job_runner_rs', sessionId: 'sess-RS', status: 'paused', createdAt: nowRS, pausedAt: nowRS, command: [process.execPath, '-e', `require('fs').writeFileSync(${JSON.stringify(runMarkRS)}, '1')`], env: {}, cwd: dirRS, pause: { reason: 'test', queued: false, progress: { current: 1, total: 10 }, checkpoint: { kind: 'none' } } }
+  cRS._saveState()
+  rigRS.ctx.fire('agent/status', { agent: agentRS, status: 'running' })
+  const resRS = await rigRS.tools.get('lrc_resume_task').execute({ jobId: 'job-rs' }, { agent: agentRS })
+  await tick(280)
+  const deferredOk = resRS.data?.status === 'resumed' && cRS.state.jobs['job-rs']?.status === 'queued' && !existsSync(runMarkRS)
+  agentRS.status = 'idle'
+  rigRS.ctx.fire('agent/status', { agent: agentRS, status: 'idle' })
+  const doneRS = await waitFor(() => cRS.state.jobs['job-rs']?.status === 'succeeded', 5000, 40)
+  check('1.10.4 lrc_resume_task 在会话 Agent 仍 running 时不立刻启动任务（保持 queued、未执行命令），idle 后才开始并成功',
+    deferredOk && Boolean(doneRS) && existsSync(runMarkRS),
+    `resumed=${resRS.data?.status} deferred=${deferredOk} final=${cRS.state.jobs['job-rs']?.status}`)
+  rmSync(dirRS, { recursive: true, force: true })
 
   // ---------- 21b. 1.9.2：历史 paused 不盖过最新任务 + 步骤 job 已成功但未标 done 的提示 ----------
   const now212 = new Date().toISOString()
