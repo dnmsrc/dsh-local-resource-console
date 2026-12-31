@@ -1170,8 +1170,8 @@ try {
         jNew: { id: 'jNew', workflowId: 'wfNew', stepId: 's2', capability: 'cap_x', status: 'succeeded', exitCode: 0, createdAt: now212, finishedAt: now212 },
       },
     },
-    registry: { capabilities: {} }, capabilityList: () => [], _orphanRunningSteps: () => [],
-  }, { version: '1.9.2-test' })
+    registry: { capabilities: {} }, capabilityList: () => [], _orphanRunningSteps: () => ['s2'],
+  }, { version: '1.10.3-test' })
   check('1.9.2 历史 paused 工作流不盖过最新任务；最新步骤 job 已 succeeded 仍 running → waiting 并提示标记 done',
     ovDoneStuck.verdict === 'waiting' && ovDoneStuck.activeWorkflowId === 'wfNew' && ovDoneStuck.controls?.pausedJobId === null && /已成功结束/.test(ovDoneStuck.headline),
     `${ovDoneStuck.verdict} | active=${ovDoneStuck.activeWorkflowId} | pausedJob=${ovDoneStuck.controls?.pausedJobId} | ${String(ovDoneStuck.headline).slice(0, 60)}`)
@@ -1233,14 +1233,14 @@ try {
     `status=${jR2.status} restarts=${JSON.stringify((jR2.restarts ?? []).map((r) => [r.code, r.healthy, r.attempt]))} warns=${JSON.stringify(jR2.warnings)}`)
   rmSync(dirR2, { recursive: true, force: true })
 
-  // ---------- 22b. 1.10.2：任务结束默认完全静默（不 inject 不 steer）；显式 injectOnFinish / wakeOnFinish 才通知 ----------
-  const mkNotifyRig = (suffix, extraDelegate = {}) => {
+  // ---------- 22b. 1.10.3：成功结束默认自动唤醒（继续已授权流程）；失败结束默认静默（不唤醒/不注入，防自动重试）；injectOnFinish/wakeOnFinish 可覆盖 ----------
+  const mkNotifyRig = (suffix, { extraDelegate = {}, runCode = 'process.exit(0)' } = {}) => {
     const dir = mkdtempSync(join(tmpdir(), `lrc-notify-${suffix}-`))
     const rig = makeCtx()
     const agent = makeAgent(`sess-${suffix}`); rig.agents.set(`sess-${suffix}`, agent)
     apply(rig.ctx, {
       dataDir: dir, dashboard: { enabled: false },
-      declaredCapabilities: [{ id: 'job_w', appPath: dir, runCommand: [process.execPath, '-e', 'process.exit(0)'] }],
+      declaredCapabilities: [{ id: 'job_w', appPath: dir, runCommand: [process.execPath, '-e', runCode] }],
       autoProbe: true, probeTimeoutMs: 40, __prober: OFFLINE_PROBER,
       __resourcesProvider: async () => ({ totalRamMb: 65536, freeRamMb: 60000, gpuFreeMb: 12000 }),
       delegate: { fallbackMs: 20, settleMs: 0, stopWaitSec: 0.1, stopTimeoutSec: 5, startTimeoutSec: 5, runTimeoutSec: 5, ...extraDelegate },
@@ -1256,29 +1256,42 @@ try {
     return { done: Boolean(done), job: rig.ctx.__lrc.state.jobs[d.data.jobId] ?? {} }
   }
 
+  // 默认：成功 → steer 唤醒（以便继续已授权流程）
   const rW = mkNotifyRig('W')
   const outW = await runNotify(rW)
-  check('1.10.2 任务结束默认完全静默：不 inject 对话气泡、不 steer 开新一轮（结果只写状态/面板）',
-    outW.done && outW.job.status === 'succeeded' && outW.job.wakeMode === 'silent' && outW.job.wakeOk === null &&
-    rW.agent.injected.length === 0 && rW.agent.steered.length === 0,
-    `mode=${outW.job.wakeMode} ok=${outW.job.wakeOk} injected=${rW.agent.injected.length} steered=${rW.agent.steered.length}`)
+  const noteW = rW.agent.steered.at(-1)?.content?.[0]?.text ?? ''
+  check('1.10.3 默认：成功结束自动唤醒会话（steer）且通知含“已授权才继续/未授权只汇报等待”',
+    outW.done && outW.job.status === 'succeeded' && outW.job.wakeMode === 'wake' && outW.job.wakeOk === true &&
+    rW.agent.steered.length === 1 && rW.agent.injected.length === 0 &&
+    /委托任务已结束/.test(noteW) && /不是用户指令/.test(noteW) && /已明确要求自动推进/.test(noteW),
+    `mode=${outW.job.wakeMode} ok=${outW.job.wakeOk} steered=${rW.agent.steered.length} injected=${rW.agent.injected.length}`)
   rmSync(rW.dir, { recursive: true, force: true })
 
-  const rW1 = mkNotifyRig('W1', { injectOnFinish: true })
-  const outW1 = await runNotify(rW1)
-  const noteW = rW1.agent.injected.at(-1)?.content?.[0]?.text ?? ''
-  check('1.10.2 显式 injectOnFinish:true 才注入通知（不 steer）；文案含“不是用户指令/不要自动重试/自动进入下一步”',
-    outW1.done && outW1.job.wakeMode === 'inject' && outW1.job.wakeOk === true && rW1.agent.steered.length === 0 &&
-    /委托任务已结束/.test(noteW) && /不是用户指令/.test(noteW) && /不要自动重试/.test(noteW) && /自动进入下一步/.test(noteW),
-    `mode=${outW1.job.wakeMode} steered=${rW1.agent.steered.length} note=${noteW.slice(-100)}`)
-  rmSync(rW1.dir, { recursive: true, force: true })
+  // 默认：失败 → 静默（不 steer 不 inject），步骤自动标 failed，避免自动重试
+  const rWF = mkNotifyRig('WF', { runCode: 'process.exit(3)' })
+  const outWF = await runNotify(rWF)
+  check('1.10.3 默认：失败结束静默（不 steer 不 inject），步骤自动标 failed（不自动重试）',
+    outWF.done && outWF.job.status === 'failed' && outWF.job.wakeMode === 'silent' && outWF.job.wakeOk === null &&
+    rWF.agent.steered.length === 0 && rWF.agent.injected.length === 0 &&
+    rWF.rig.ctx.__lrc.state.workflows[outWF.job.workflowId]?.steps?.[0]?.status === 'failed',
+    `mode=${outWF.job.wakeMode} ok=${outWF.job.wakeOk} steered=${rWF.agent.steered.length} injected=${rWF.agent.injected.length}`)
+  rmSync(rWF.dir, { recursive: true, force: true })
 
-  const rW2 = mkNotifyRig('W2', { wakeOnFinish: true })
-  const outW2 = await runNotify(rW2)
-  check('1.10.2 显式 wakeOnFinish:true 才用 steer 自动唤醒会话',
-    outW2.done && outW2.job.wakeMode === 'wake' && rW2.agent.steered.some((m) => /委托任务已结束/.test(m.content?.[0]?.text ?? '')) && rW2.agent.injected.length === 0,
-    `mode=${outW2.job.wakeMode} steered=${rW2.agent.steered.length}`)
-  rmSync(rW2.dir, { recursive: true, force: true })
+  // 成功但显式 wakeOnFinish:false → 静默；显式 injectOnFinish:true → 只 inject 不 steer
+  const rW0 = mkNotifyRig('W0', { extraDelegate: { wakeOnFinish: false } })
+  const outW0 = await runNotify(rW0)
+  check('1.10.3 显式 wakeOnFinish:false 时成功结束也静默（不 steer 不 inject）',
+    outW0.done && outW0.job.wakeMode === 'silent' && rW0.agent.steered.length === 0 && rW0.agent.injected.length === 0,
+    `mode=${outW0.job.wakeMode} steered=${rW0.agent.steered.length} injected=${rW0.agent.injected.length}`)
+  rmSync(rW0.dir, { recursive: true, force: true })
+
+  const rW1 = mkNotifyRig('W1', { extraDelegate: { injectOnFinish: true } })
+  const outW1 = await runNotify(rW1)
+  const noteW1 = rW1.agent.injected.at(-1)?.content?.[0]?.text ?? ''
+  check('1.10.3 显式 injectOnFinish:true 成功结束只 inject 通知（不 steer）',
+    outW1.done && outW1.job.wakeMode === 'inject' && outW1.job.wakeOk === true && rW1.agent.steered.length === 0 && /委托任务已结束/.test(noteW1),
+    `mode=${outW1.job.wakeMode} steered=${rW1.agent.steered.length} injected=${rW1.agent.injected.length}`)
+  rmSync(rW1.dir, { recursive: true, force: true })
 
   // ---------- 23. 1.10.0：会话隔离——每个会话的编排/任务互相独立，不能跨会话查看/修改/委托/释放/暂停/恢复 ----------
   const dirIso = mkdtempSync(join(tmpdir(), 'lrc-isolation-'))

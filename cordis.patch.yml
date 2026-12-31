@@ -67,10 +67,11 @@
         #   startTimeoutSec: 180
         #   readyTimeoutSec: 180
         #   runTimeoutSec: 28800    # 默认 8h；0 = 不超时（按任务耗时配置足够大）
-        #   # 1.10.2：任务结束默认**完全静默**——不 inject 对话气泡、不 steer 自动唤醒；结果只写入状态/工作流/面板，
-        #   #         会话侧 AI 在用户下次发消息时用 lrc_status 查看并汇报（避免对话里自动冒出通知气泡）
-        #   injectOnFinish: false   # true：agent.inject 一条结果通知到会话上下文（不自动开新一轮；会在下次对话里显示为用户气泡）
-        #   wakeOnFinish: false     # true：steer/followup 自动唤醒会话（旧行为，会自动开启新一轮模型请求）
+        #   # 1.10.3：任务结束按结果处理（默认）——
+        #   #   成功：自动 steer 唤醒会话，让 AI 核对结果、把步骤标 done 并继续用户已授权的后续步骤（否则 s2 成功后整条工作流会停住）
+        #   #   失败：静默（不唤醒、不注入），结果/失败原因只写状态/工作流/面板；不自动重试失败步骤，用户下次发消息时 AI 先 lrc_status 查看
+        #   injectOnFinish: false   # true：改为只 agent.inject 上下文通知（不自动开新一轮；会在对话里显示为用户气泡）
+        #   wakeOnFinish: default    # 'success'（默认，仅成功唤醒）| 'always'/true（成功失败都唤醒）| 'never'/false（总是不唤醒）
         # 暂停/恢复（面板按钮或 lrc_pause_task / lrc_resume_task）：
         #   · 暂停：记录进度与最新检查点 → 结束任务进程树 → 释放租约并空出资源（不重启被停的让位能力）
         #   · 恢复：清理同组占用资源的能力（有 stopCommand 用它，否则按声明端口结束进程树）→ 校验资源 →

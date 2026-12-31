@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.10.3 - 2026-12-31
+
+修复 1.10.2 矫枉过正导致的“s2 成功后整条工作流直接中断”：`job-mybenb2c-qju`（wf-mybci03h s2 零 LoRA 基模 A 图）18:39:00 成功（exit 0 / 1555s），但因 1.10.2 任务结束完全静默，会话 AI 没被唤醒去把 s2 标 done / 委托 s3，工作流停在 s2 running、s3 pending；同时面板红字误报“疑似会话中断：步骤 s2 停在 running，但没有任何租约或委托任务”。
+
+- **通知策略按结果区分（默认，1.10.3）**：
+  - **成功结束**：默认 `steer` 唤醒会话（`wakeMode='wake'`），让 AI 核对结果、`lrc_update_workflow` 标 done，并在用户已明确授权（如“开始吧/跑完整流程”）时继续下一步（s3）；若用户未授权后续或要求先审核，通知文案要求只汇报并等待。
+  - **失败结束**：默认静默（不唤醒、不 inject），结果/失败原因只写状态/工作流/面板，避免 16:37 那样被自动唤醒后擅自复位重试失败步骤；用户下次发消息时按规则先 `lrc_status` 查看再汇报。
+  - 覆盖项：`delegate.injectOnFinish:true`（只 inject 不唤醒）、`delegate.wakeOnFinish: 'success'(默认) | 'always' | 'never' | true | false`。
+- **面板误报修复**：`activeOrphans` 排除“步骤 running 但对应 job 已 succeeded”的情况（之前 orphan 分支排在 succeeded-job 预判之前，误显示红色“可能中断了”）；现在显示琥珀色「等待继续：步骤 sX … 委托任务已成功结束（job），但步骤仍为 running」，提示成功结束默认会自动唤醒、未继续则发消息让 AI 查 `lrc_status` 后继续。
+- **系统提示**：规则 8 改为“成功默认唤醒继续已授权流程；失败默认静默不自动重试”；规则 10 明确用户已说“开始/跑完/自动继续”时可沿已编排步骤推进，但用户询问/要求审核/等待/停手时不得抢跑，失败重试需用户确认。
+- 测试：默认成功 wake / 默认失败 silent / `wakeOnFinish:false` 成功也静默 / `injectOnFinish:true` 只 inject；面板 21b 用例补上真实 `_orphanRunningSteps` 返回 running 步骤（此前 fake 返回空导致未覆盖分支）；`selftest 164/164`、`selfcheck 25/25`、`e2e-dsh 7/7`。
+- 当前处置：s2 产物已成功；dsh 仍 1.10.1 且当前无运行中任务/租约，可重启加载 1.10.3，然后在会话里让 AI 核对并标记 s2 done、继续 s3（s3 成功后会自动唤醒继续 s4）。
+
+
 ## 1.10.2 - 2026-12-31
 
 修复 1.10.1 的“又复现”：任务结束改为 `agent.inject` 后虽然不再自动开启新一轮模型请求，但 dsh 仍会把注入的 user 消息在**用户下次发消息时显示成对话气泡**（会话日志：job 17:23:23 结束，注入消息直到 18:10:40 用户发「开始」时才以 user/message 出现在历史里，紧挨在「开始」上方），用户看起来仍然像“插件自动发了消息”。
