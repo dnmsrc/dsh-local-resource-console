@@ -577,6 +577,26 @@ try {
       (ovRunlog.hints ?? []).some((h) => /任务日志 \d+ 秒前刚更新/.test(h)),
       `${ovRunlog.progress?.current}/${ovRunlog.progress?.total} ${ovRunlog.progress?.logFile} | ${String(ovRunlog.headline).slice(0, 80)}`)
     delete c6.state.jobs['job-runlog']
+    // 1.10.5：恢复续跑首步 tqdm 输出 `600/6000 [00:00<?, ?it/s]`（速率/ETA 尚为 ?）也要识别为最新进度，
+    //        不能回退匹配旧日志行（否则面板误显示旧的 1/6000 与旧速率）
+    writeFileSync(join(jobsDir6, 'job-pending.run.log'),
+      'shihan_krea2_v11_main: 10%|█ | 600/6000 [04:14<423:21:04, 254.05s/it, lr: 1.0e-04 loss: 1.557e-01]\n' +
+      'Skipping first sample due to config setting\n' +
+      'shihan_krea2_v11_main: 10%|█ | 600/6000 [00:00<?, ?it/s]', 'utf8')
+    c6.state.jobs['job-pending'] = {
+      id: 'job-pending', status: 'running', stage: 'running', stepId: 's3', capability: 'lora_training', workflowId: 'wf-x',
+      createdAt: new Date(Date.now() + 1000).toISOString(), startedAt: new Date().toISOString(),
+      cwd: join(dir6, 'no-logs-here'), progressBase: 0, progressTotal: 6000, resumedFromStep: 600, resumeCount: 2,
+      resumePlan: { strategy: 'native' }, command: ['python', 'run.py', 'x.yaml'],
+    }
+    const ovPend = await collectOverview(c6, { version: 'test' })
+    check('1.10.5 恢复续跑首步（?it/s）不回退匹配旧进度行：显示 600/6000、不编造速率/ETA',
+      ovPend.progress?.kind === 'training' && ovPend.progress?.current === 600 && ovPend.progress?.total === 6000 &&
+      ovPend.progress?.pct === 10 && ovPend.progress?.secPerIt == null && ovPend.progress?.etaAt == null &&
+      !/254\.05|null|NaN/.test(String(ovPend.headline)) &&
+      (ovPend.hints ?? []).some((h) => /从第 600/.test(h)),
+      `${ovPend.progress?.current}/${ovPend.progress?.total} | ${String(ovPend.headline).slice(0, 90)}`)
+    delete c6.state.jobs['job-pending']
   }
   await dash6?.close?.()
 
@@ -885,6 +905,8 @@ try {
     planCustom.strategy === 'custom' && planCustom.command.includes('C:/x/ck.safetensors') && planCustom.command.includes('5'), JSON.stringify(planCustom.command))
   const parsedProgR = parseLastProgress('steps:  93%|██| 970/1036 [4:34:07<18:40, 16.97s/it, avr_loss=0.0651]')
   check('parseLastProgress 解析 tqdm 进度（暂停快照用）', parsedProgR?.current === 970 && parsedProgR?.total === 1036 && parsedProgR?.loss === 0.0651 && parsedProgR?.secPerIt === 16.97, JSON.stringify(parsedProgR))
+  const parsedPendR = parseLastProgress('old: 1/6000 [04:14<423:21:04, 254.05s/it]\nshihan: 10%|█ | 600/6000 [00:00<?, ?it/s]\n')
+  check('parseLastProgress 识别 tqdm 起步行（?it/s）：取最新步数，速率/ETA 为 null', parsedPendR?.current === 600 && parsedPendR?.total === 6000 && parsedPendR?.secPerIt === null && parsedPendR?.etaSec === null && parsedPendR?.pending === true, JSON.stringify(parsedPendR))
   const badMeta = readSafetensorsMeta(join(outR, 'demo-000005.safetensors'))
   check('readSafetensorsMeta：半截 safetensors 判为无效（暂停时不会把写了一半的检查点当可用）', Boolean(badMeta) && badMeta.valid === false, JSON.stringify(badMeta))
   rmSync(dirR, { recursive: true, force: true }); rmSync(dirAdj, { recursive: true, force: true })

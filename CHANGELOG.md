@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.10.5 - 2026-12-31
+
+修复用户反馈「点恢复后并没有恢复」：面板仍显示 `进度 1/6000 步（0%），约 254.05 秒/步，预计 13:24 完成`，而日志 `job-mybhjsk4-uqm.run.log` 实际已按 1.10.4 原生续跑成功：
+
+```
+#### IMPORTANT RESUMING FROM output\shihan_krea2_v11_main\shihan_krea2_v11_main_000000600.safetensors ####
+Found step 600 in metadata, starting from there
+Loading optimizer state from output\shihan_krea2_v11_main\optimizer.pt
+shihan_krea2_v11_main:  10%|█         | 600/6000 [00:00<?, ?it/s]
+```
+
+（GPU 100%、显存 11.8G，正在执行第 601 步；`600/6000 [00:00<?, ?it/s]` 是 tqdm 恢复首步刚初始化、尚未完成第一次速率采样的进度行。）
+
+**根因**：tqdm 恢复首步的进度行里耗时 `<`、ETA、速率全是 `?`（`[00:00<?, ?it/s]`），`readJobActivity` / `parseLastProgress` 的解析正则要求 `[0-9:]+<[0-9:]+,\s*[0-9.]+\s*(s/it|it/s|s/step)`，匹配不上这一行 → 倒序扫描越过它，命中日志里上一次从头跑留下的旧行 `1/6000 [04:14<423:21:04, 254.05s/it]` → 面板误显示 1/6000（0%）、旧速率 254.05 秒/步和错误的预计完成时间 13:24。任务本身没有重头跑。
+
+修复：
+
+- **`lib/dashboard.js`、`lib/resume.js` 进度解析**：耗时/ETA 允许 `?`、速率允许 `?`（`[0-9:?]+`、`([0-9.]+|\?)`）；`?` 速率解析为 `secPerIt:null`、`etaSec:null`、`pending:true`，不沿用旧行、不伪造 0；倒序取最后一条匹配，恢复首步显示 `600/6000（10%）`。首步完成后出现正常进度行即自动切回秒/步与预计完成时间。
+- **面板 headline**：无速率/ETA 时显示「正在执行当前步，等待首个速率采样刷新」（不再出现 `约 null 秒/步`）。
+- **`lib/workflow.js`**：失败根因提取的 tqdm 噪声识别同步支持 `?` 速率，避免把这类进度行误当错误行。
+- **测试**：新增 `parseLastProgress` 对 `600/6000 [00:00<?, ?it/s]` 的回归；新增面板概览端到端回归（旧 `1/6000 … 254.05s/it` 行在前 + 新 `600/6000 [00:00<?, ?it/s]` 行在后 → progress 600/6000、pct 10、headline 不含 254.05/null）；`selftest 168/168`、`selfcheck 25/25`。
+- 面板服务在 dsh 进程内，重启 dsh 后才加载 1.10.5；**训练运行期间请勿重启 dsh**——首个 601 步进度行出现后旧版解析也会正常显示 601/6000。
+
+
 ## 1.10.4 - 2026-12-31
 
 修复用户反馈：暂停 LoRA 训练后让 AI 继续，结果**从头重跑**且该轮会话 `ECONNREFUSED` 处理失败。查 D:/tmp/dsh 会话日志与 ai-toolkit 源码，两个插件问题叠加：
