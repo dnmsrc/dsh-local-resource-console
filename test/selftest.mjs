@@ -379,7 +379,9 @@ try {
   check('delegate 后台任务完成（succeeded, exit 0）', job.status === 'succeeded' && job.exitCode === 0, job.status)
   check('delegate 依次执行 stopCommand → runCommand → startCommand', existsSync(stopMark) && existsSync(runMark) && existsSync(startMark) && readFileSync(runMark, 'utf8').includes('TRAIN_OK'), `stop=${existsSync(stopMark)} run=${existsSync(runMark)} start=${existsSync(startMark)}`)
   check('delegate 结束释放租约', !rig4.ctx.__lrc.state.leases.gpu, JSON.stringify(rig4.ctx.__lrc.state.leases))
-  check('delegate 唤醒会话并带结果/jobId', agentD4.steered.some((m) => /委托任务已结束/.test(m.content?.[0]?.text ?? '') && (m.content?.[0]?.text ?? '').includes(jobId)), String(agentD4.steered.length))
+  check('1.10.1 delegate 结束默认只做非唤醒式通知（inject 含结果/jobId），不 steer 自动开启新一轮',
+    agentD4.injected.some((m) => /委托任务已结束/.test(m.content?.[0]?.text ?? '') && (m.content?.[0]?.text ?? '').includes(jobId)) && agentD4.steered.length === 0,
+    `injected=${agentD4.injected.length} steered=${agentD4.steered.length}`)
   check('delegate 记录 stops/restarts（local_llm 重启就绪）', job.stops?.[0]?.capability === 'local_llm' && job.restarts?.[0]?.healthy === true, JSON.stringify({ stops: job.stops?.length, restarts: job.restarts?.length }))
   // 残留 running 步骤（无租约、无任务、无终态 job）在 status 里给出提示
   rig4.ctx.__lrc.state.workflows['wf-orphan'] = {
@@ -681,7 +683,7 @@ try {
   }
   const job9 = rig9.ctx.__lrc.state.jobs[job9id] ?? {}
   check('收到 agent/status=idle 后才停模型并执行（succeeded）', job9.status === 'succeeded' && existsSync(stopMark9) && existsSync(runMark9) && existsSync(startMark9), `${job9.status} stop=${existsSync(stopMark9)} run=${existsSync(runMark9)}`)
-  check('空闲触发后唤醒送达原会话 Agent', job9.wakeOk === true && agent9.steered.length > 0, `wakeOk=${job9.wakeOk} steered=${agent9.steered.length}`)
+  check('1.10.1 空闲触发后结果通知送达原会话（inject，不 steer 自动触发新一轮）', job9.wakeOk === true && agent9.injected.length > 0 && agent9.steered.length === 0, `wakeOk=${job9.wakeOk} injected=${agent9.injected.length} steered=${agent9.steered.length}`)
   // 委托失败 → 步骤自动标 failed（不再停 running），并带退出码
   const p9b = await T9.get('lrc_plan_workflow').execute({ goal: '再训练一个 LoRA', steps: [{ title: '会失败', capability: 'lora_training', phase: 'smoke', runCommand: [process.execPath, '-e', 'process.exit(3)'] }] }, { agent: { id: 'sess-9' } })
   const d9b = await T9.get('lrc_delegate').execute({ workflowId: p9b.data.workflowId, stepId: 's1' }, { agent: { id: 'sess-9' } })
@@ -709,7 +711,7 @@ try {
   const wf9c = rig9.ctx.__lrc.state.workflows[p9c.data.workflowId] ?? {}
   const st9c = wf9c.steps?.[0] ?? {}
   check('委托失败备注写入根因行（ValueError: …）而不是包装层命令清单', /ValueError: either --sdpa/.test(st9c.note ?? '') && !/some-long-argument/.test(st9c.note ?? '') && /ValueError: either --sdpa/.test(job9c.rootCause ?? ''), `note=${String(st9c.note ?? '').slice(0, 110)} | rootCause=${String(job9c.rootCause ?? '').slice(0, 60)}`)
-  check('委托失败按完整日志分类 config 并附建议（步骤与 job 一致）', st9c.failureKind === 'config' && job9c.failureKind === 'config' && /参数/.test(st9c.advice ?? '') && /失败原因：ValueError/.test(agent9.steered.at(-1)?.content?.[0]?.text ?? ''), `${st9c.failureKind}/${job9c.failureKind}`)
+  check('委托失败按完整日志分类 config 并附建议（步骤与 job 一致）', st9c.failureKind === 'config' && job9c.failureKind === 'config' && /参数/.test(st9c.advice ?? '') && /失败原因：ValueError/.test(agent9.injected.at(-1)?.content?.[0]?.text ?? ''), `${st9c.failureKind}/${job9c.failureKind}`)
   rmSync(dir9, { recursive: true, force: true })
 
   // ---------- 17b. 1.7.0：启动自愈（上次进程退出遗留的 running job / 孤儿 running 步骤） ----------
@@ -1026,7 +1028,7 @@ try {
     resQ.ok === true && resQ.strategy === 'weights' && resQ.remainingSteps === 60 && Boolean(finishedQ) && jQ.status === 'succeeded' &&
     argvQ.includes('--network_weights') && argvQ.some((a) => String(a).replace(/\\/g, '/').endsWith('q-000004.safetensors')) && argvQ.includes('--max_train_steps') && argvQ[argvQ.indexOf('--max_train_steps') + 1] === '60' && !argvQ.includes('--max_train_epochs') &&
     existsSync(strataUpQ) && (jQ.restarts ?? []).some((r) => r.capability === 'local_llm' && r.healthy === true) &&
-    agentQ.steered.some((m) => /委托任务已结束/.test(m.content?.[0]?.text ?? '')),
+    agentQ.injected.some((m) => /委托任务已结束/.test(m.content?.[0]?.text ?? '')),
     JSON.stringify({ strategy: resQ.strategy, rem: resQ.remainingSteps, job: jQ.status, strataRestored: existsSync(strataUpQ), argvTail: argvQ.slice(-8) }))
   try { dummyChildQ.kill() } catch { /* ignore */ }
   rmSync(dirQ, { recursive: true, force: true })
@@ -1146,9 +1148,9 @@ try {
   check('1.8.3 所有 Agent 空闲且安静窗口结束后才停模型、执行并重启恢复',
     Boolean(finishedS) && jS.status === 'succeeded' && existsSync(stopS) && existsSync(runS) && existsSync(startS),
     `status=${jS.status} stop=${existsSync(stopS)} run=${existsSync(runS)} start=${existsSync(startS)}`)
-  check('1.8.3 任务结束优先唤醒根会话（父会话），不唤醒已结束的子智能体',
-    jS.wakeOk === true && jS.wakeTarget === 'sess-parent' && parentS.steered.length > 0 && subS.steered.length === 0,
-    `wakeOk=${jS.wakeOk} target=${jS.wakeTarget} parentSteered=${parentS.steered.length} subSteered=${subS.steered.length}`)
+  check('1.8.3 任务结束通知优先送达根会话（父会话，inject 非唤醒式），不投递给已结束的子智能体',
+    jS.wakeOk === true && jS.wakeTarget === 'sess-parent' && parentS.injected.length > 0 && parentS.steered.length === 0 && subS.steered.length === 0,
+    `wakeOk=${jS.wakeOk} target=${jS.wakeTarget} parentInjected=${parentS.injected.length} parentSteered=${parentS.steered.length} subSteered=${subS.steered.length}`)
   check('失败分类：输入/工作流参数校验错误（如模型文件名不在可用列表）归为 config 并给通用建议',
     (() => { const c = classifyFailure('HTTP 400 prompt_outputs_failed_validation value_not_in_list clip_name'); return c.kind === 'config' && /可用列表|工作流参数/.test(c.advice ?? '') })(), '')
   rmSync(dirS, { recursive: true, force: true })
@@ -1230,6 +1232,50 @@ try {
     (jR2.warnings ?? []).some((x) => /第 1 次重启未就绪.*重试/.test(x)) && !(jR2.warnings ?? []).some((x) => /已尝试 2 次/.test(x)),
     `status=${jR2.status} restarts=${JSON.stringify((jR2.restarts ?? []).map((r) => [r.code, r.healthy, r.attempt]))} warns=${JSON.stringify(jR2.warnings)}`)
   rmSync(dirR2, { recursive: true, force: true })
+
+  // ---------- 22b. 1.10.1：任务结束通知默认 inject（不自动开启新一轮）；文案明确不要自动重试；wakeOnFinish 可显式恢复自动唤醒 ----------
+  const dirW = mkdtempSync(join(tmpdir(), 'lrc-notify-'))
+  const rigW = makeCtx()
+  const agentW = makeAgent('sess-W'); rigW.agents.set('sess-W', agentW)
+  apply(rigW.ctx, {
+    dataDir: dirW, dashboard: { enabled: false },
+    declaredCapabilities: [{ id: 'job_w', appPath: dirW, runCommand: [process.execPath, '-e', 'process.exit(0)'] }],
+    autoProbe: true, probeTimeoutMs: 40, __prober: OFFLINE_PROBER,
+    __resourcesProvider: async () => ({ totalRamMb: 65536, freeRamMb: 60000, gpuFreeMb: 12000 }),
+    delegate: { fallbackMs: 20, settleMs: 0, stopWaitSec: 0.1, stopTimeoutSec: 5, startTimeoutSec: 5, runTimeoutSec: 5 },
+  })
+  await tick(100)
+  const TW = rigW.tools
+  const pW = await TW.get('lrc_plan_workflow').execute({ goal: '通知文案测试', steps: [{ title: '冒烟', capability: 'job_w', phase: 'smoke' }], skipSmoke: true }, { agent: { id: 'sess-W' } })
+  const dW = await TW.get('lrc_delegate').execute({ workflowId: pW.data.workflowId, stepId: 's1' }, { agent: { id: 'sess-W' } })
+  rigW.ctx.__lrc.notifyTurnEnd('sess-W')
+  const doneW = await waitFor(() => { const j = rigW.ctx.__lrc.state.jobs[dW.data.jobId]; return j && (j.status === 'succeeded' || j.status === 'failed') }, 6000, 40)
+  const jW = rigW.ctx.__lrc.state.jobs[dW.data.jobId] ?? {}
+  const noteW = agentW.injected.at(-1)?.content?.[0]?.text ?? ''
+  check('1.10.1 任务结束通知是系统通知/不自动继续：inject 送达且不 steer；文案含“不是用户指令/不要自动重试/不要自动进入下一步”',
+    Boolean(doneW) && jW.status === 'succeeded' && jW.wakeMode === 'inject' && jW.wakeOk === true && agentW.steered.length === 0 && /委托任务已结束/.test(noteW) && /不是用户指令/.test(noteW) && /不要自动重试/.test(noteW) && /自动进入下一步/.test(noteW),
+    `mode=${jW.wakeMode} ok=${jW.wakeOk} steered=${agentW.steered.length} note=${noteW.slice(-120)}`)
+  // 显式 wakeOnFinish:true 才恢复自动唤醒（steer）
+  const dirW2 = mkdtempSync(join(tmpdir(), 'lrc-notify2-'))
+  const rigW2 = makeCtx()
+  const agentW2 = makeAgent('sess-W2'); rigW2.agents.set('sess-W2', agentW2)
+  apply(rigW2.ctx, {
+    dataDir: dirW2, dashboard: { enabled: false },
+    declaredCapabilities: [{ id: 'job_w2', appPath: dirW2, runCommand: [process.execPath, '-e', 'process.exit(0)'] }],
+    autoProbe: true, probeTimeoutMs: 40, __prober: OFFLINE_PROBER,
+    __resourcesProvider: async () => ({ totalRamMb: 65536, freeRamMb: 60000, gpuFreeMb: 12000 }),
+    delegate: { fallbackMs: 20, settleMs: 0, wakeOnFinish: true, stopWaitSec: 0.1, stopTimeoutSec: 5, startTimeoutSec: 5, runTimeoutSec: 5 },
+  })
+  await tick(100)
+  const pW2 = await rigW2.tools.get('lrc_plan_workflow').execute({ goal: '显式唤醒测试', steps: [{ title: '冒烟', capability: 'job_w2', phase: 'smoke' }], skipSmoke: true }, { agent: { id: 'sess-W2' } })
+  const dW2 = await rigW2.tools.get('lrc_delegate').execute({ workflowId: pW2.data.workflowId, stepId: 's1' }, { agent: { id: 'sess-W2' } })
+  rigW2.ctx.__lrc.notifyTurnEnd('sess-W2')
+  const doneW2 = await waitFor(() => { const j = rigW2.ctx.__lrc.state.jobs[dW2.data.jobId]; return j && (j.status === 'succeeded' || j.status === 'failed') }, 6000, 40)
+  const jW2 = rigW2.ctx.__lrc.state.jobs[dW2.data.jobId] ?? {}
+  check('1.10.1 delegate.wakeOnFinish:true 才用 steer 自动唤醒会话（显式配置）',
+    Boolean(doneW2) && jW2.status === 'succeeded' && jW2.wakeMode === 'wake' && agentW2.steered.some((m) => /委托任务已结束/.test(m.content?.[0]?.text ?? '')),
+    `mode=${jW2.wakeMode} steered=${agentW2.steered.length}`)
+  rmSync(dirW, { recursive: true, force: true }); rmSync(dirW2, { recursive: true, force: true })
 
   // ---------- 23. 1.10.0：会话隔离——每个会话的编排/任务互相独立，不能跨会话查看/修改/委托/释放/暂停/恢复 ----------
   const dirIso = mkdtempSync(join(tmpdir(), 'lrc-isolation-'))

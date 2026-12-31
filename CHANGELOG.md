@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.10.1 - 2026-12-31
+
+修复用户反馈「没让它继续自动编排工作流，却还是自动触发了」：查 dsh 会话日志（session-a5337ec4，16:29–16:40）确认——不是插件自身在编排，而是**会话侧 AI 在收到插件“委托任务已结束”通知后自行复位重试**；插件侧的两处设计放大了该行为：
+
+- 证据：16:29 用户发「确认」→ AI 于 16:30:49 `lrc_plan_workflow`（wf-mybb0rsa）并 `lrc_delegate` s1（job-mybb0xfh-ft2）；16:32:54 任务失败（exit 3221225477 = 0xC0000005 access violation），插件用 `steer` 注入「委托任务已结束」并直接把会话唤醒成新一轮 turn；16:34 用户说「先给我审核一下」，AI 做审核图；**16:37:39 AI 自行**调用 `lrc_update_workflow` 把 s1 复位 pending（备注“疑瞬时故障，复位重试”）并再次 `lrc_delegate`（job-mybb9k07-6n0）；16:39 用户问「给我完整地址」时任务仍在跑（Strata 被停让位 → 模型请求重试 5/5），16:39:27 任务再次失败，插件再注入失败通知即截图中的气泡。
+- **任务结束默认改为非唤醒式通知**：`_runJob` 终态默认不再用 `steer/followup` 自动开启新一轮模型请求，而是 `agent.inject()` 只把结果追加到会话上下文（`delegate.wakeOnFinish: false` 默认；显式 `true` 恢复旧自动唤醒；`notifyOnFinish: false` 完全不通知）。资源冲突/挂起恢复的 `_wake` 仍用 steer（会话被挂起后的继续）。
+- **通知文案去掉“下一步/重新编排”指令**：`_jobWakeText` 明确标注“系统通知、不是用户指令”，并要求向用户汇报、等待明确指示；不再写“调用 lrc_update_workflow 通过闸门…或标 failed 重新编排”。
+- **系统提示与工具说明增加用户确认约束**：新增规则 10——plan/acquire/delegate/resume/update(pending 重试)/重新编排都必须基于用户当前明确指令；用户说审核/等待/停手时不得擅自复位重试或继续下一步；任务结束通知只是汇报触发点，不是用户许可。`lrc_delegate`/`lrc_update_workflow` 描述同步。
+- 测试：原“唤醒”断言改为“inject 通知且不 steer”；新增「通知文案含不是用户指令/不要自动重试」与「显式 `wakeOnFinish: true` 才 steer 自动唤醒」回归；`selftest` 162/162、`selfcheck` 25/25、`e2e-dsh` 7/7。
+- 附：两次任务失败本身是 ai-toolkit 在加载/量化 Krea2 模型阶段崩溃（exit 3221225477 / 0xC0000005），与插件调度无关，需另查模型/量化配置。
+
+
 ## 1.10.0 - 2026-12-31
 
 修复用户反馈：开了新会话发消息时，对话里自动出现一条「【本地资源调度台已就绪】…」用户气泡（插件 `agent/inject` 注入的可见消息，打扰在 dsh 里的其它工作）；并要求**任务编排按会话 id 相互独立、互不干扰**。

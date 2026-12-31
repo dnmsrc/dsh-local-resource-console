@@ -67,6 +67,8 @@
         #   startTimeoutSec: 180
         #   readyTimeoutSec: 180
         #   runTimeoutSec: 28800    # 默认 8h；0 = 不超时（按任务耗时配置足够大）
+        #   wakeOnFinish: false     # 任务结束默认只 agent.inject 非唤醒式通知（不自动开启新一轮模型请求，避免 AI 自动重试/继续编排）；
+        #                           # true 恢复旧行为：steer/followup 自动唤醒会话；notifyOnFinish:false 则完全不通知
         # 暂停/恢复（面板按钮或 lrc_pause_task / lrc_resume_task）：
         #   · 暂停：记录进度与最新检查点 → 结束任务进程树 → 释放租约并空出资源（不重启被停的让位能力）
         #   · 恢复：清理同组占用资源的能力（有 stopCommand 用它，否则按声明端口结束进程树）→ 校验资源 →
