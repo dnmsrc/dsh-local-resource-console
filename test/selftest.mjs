@@ -209,17 +209,31 @@ try {
   const a3 = await acq.execute({ capability: 'some_unknown_capability' }, { agent: { id: 'sess-X' } })
   check('未声明能力 → unavailable + 边界', a3.data.status === 'unavailable' && /先声明|边界/.test(a3.text), a3.data.reason ?? '')
 
-  // ---------- 9. agent/created 注入能力摘要（仅新会话；resume/compact 不注入） ----------
+  // ---------- 9. 1.10.0：新会话默认不再自动注入用户可见消息（能力/面板 URL 已在系统提示）；显式开启才注入 ----------
   const agentD = makeAgent('sess-D'); agents.set('sess-D', agentD)
   ctx.fire('agent/created', { agent: agentD, source: 'startup' })
   await tick(80)
-  check('新会话（source=startup）收到能力摘要注入', agentD.injected.length >= 1 && /资源调度台已就绪/.test(agentD.injected[0].content?.[0]?.text ?? ''), `${agentD.injected.length} 条`)
+  check('1.10.0 新会话默认不注入用户可见消息（不再自动发「已就绪」气泡）', agentD.injected.length === 0, `${agentD.injected.length} 条`)
   const agentResume9 = makeAgent('sess-R'); agents.set('sess-R', agentResume9)
   ctx.fire('agent/created', { agent: agentResume9, source: 'resume' })
   const agentCompact9 = makeAgent('sess-C'); agents.set('sess-C', agentCompact9)
   ctx.fire('agent/created', { agent: agentCompact9, source: 'compact' })
   await tick(80)
-  check('恢复/压缩旧会话（source=resume/compact）不注入消息', agentResume9.injected.length === 0 && agentCompact9.injected.length === 0, `resume=${agentResume9.injected.length} compact=${agentCompact9.injected.length}`)
+  check('恢复/压缩旧会话（source=resume/compact）也不注入消息', agentResume9.injected.length === 0 && agentCompact9.injected.length === 0, `resume=${agentResume9.injected.length} compact=${agentCompact9.injected.length}`)
+  // 显式 injectCapabilitySummary:true 才向新会话注入（且仅 startup）
+  const dirInj = mkdtempSync(join(tmpdir(), 'lrc-inj-'))
+  const rigInj = makeCtx()
+  const agentInj = makeAgent('sess-inj'); rigInj.agents.set('sess-inj', agentInj)
+  apply(rigInj.ctx, { dataDir: dirInj, injectCapabilitySummary: true, declaredCapabilities: [{ id: 'comfyui', appPath: fakeApp }], autoProbe: true, probeTimeoutMs: 40, __prober: OFFLINE_PROBER, dashboard: { enabled: false } })
+  rigInj.ctx.fire('agent/created', { agent: agentInj, source: 'startup' })
+  await tick(80)
+  const agentInjR = makeAgent('sess-injR'); rigInj.agents.set('sess-injR', agentInjR)
+  rigInj.ctx.fire('agent/created', { agent: agentInjR, source: 'resume' })
+  await tick(80)
+  check('显式 injectCapabilitySummary:true 才注入能力摘要（startup 注入、resume 不注入）',
+    agentInj.injected.length === 1 && /资源调度台已就绪/.test(agentInj.injected[0].content?.[0]?.text ?? '') && agentInjR.injected.length === 0,
+    `startup=${agentInj.injected.length} resume=${agentInjR.injected.length}`)
+  rmSync(dirInj, { recursive: true, force: true })
 
   // ---------- 10. 状态文本 ----------
   const st = await tools.get('lrc_status').execute({}, { agent: { id: 'sess-A' } })
@@ -1216,6 +1230,87 @@ try {
     (jR2.warnings ?? []).some((x) => /第 1 次重启未就绪.*重试/.test(x)) && !(jR2.warnings ?? []).some((x) => /已尝试 2 次/.test(x)),
     `status=${jR2.status} restarts=${JSON.stringify((jR2.restarts ?? []).map((r) => [r.code, r.healthy, r.attempt]))} warns=${JSON.stringify(jR2.warnings)}`)
   rmSync(dirR2, { recursive: true, force: true })
+
+  // ---------- 23. 1.10.0：会话隔离——每个会话的编排/任务互相独立，不能跨会话查看/修改/委托/释放/暂停/恢复 ----------
+  const dirIso = mkdtempSync(join(tmpdir(), 'lrc-isolation-'))
+  const isoProber = {
+    exists: () => true, isDir: () => true,
+    tcp: async () => false, http: async () => ({ ok: false, status: 0 }),
+  }
+  const rigIso = makeCtx()
+  apply(rigIso.ctx, {
+    dataDir: dirIso, dashboard: { enabled: false },
+    declaredCapabilities: [
+      { id: 'cap_iso', appPath: dirIso, runCommand: [process.execPath, '-e', 'process.exit(0)'], group: 'gpu' },
+    ],
+    autoProbe: true, probeTimeoutMs: 40, __prober: isoProber,
+    __resourcesProvider: async () => ({ totalRamMb: 65536, freeRamMb: 60000, gpuFreeMb: 12000 }),
+  })
+  await tick(120)
+  const TI = rigIso.tools; const cI = rigIso.ctx.__lrc
+  const pA = await TI.get('lrc_plan_workflow').execute({ goal: '会话 A 的独立任务', steps: [{ title: 'A 步骤', capability: 'cap_iso', phase: 'smoke' }], skipSmoke: true }, { agent: { id: 'sess-iso-A' } })
+  const pB = await TI.get('lrc_plan_workflow').execute({ goal: '会话 B 的独立任务', steps: [{ title: 'B 步骤', capability: 'cap_iso', phase: 'smoke' }], skipSmoke: true }, { agent: { id: 'sess-iso-B' } })
+  const wfIA = pA.data.workflowId; const wfIB = pB.data.workflowId
+  check('1.10.0 工作流按会话 id 绑定（各自 rootSessionId 独立）',
+    cI.state.workflows[wfIA]?.sessionId === 'sess-iso-A' && cI.state.workflows[wfIA]?.rootSessionId === 'sess-iso-A' &&
+    cI.state.workflows[wfIB]?.sessionId === 'sess-iso-B' && cI.state.workflows[wfIB]?.rootSessionId === 'sess-iso-B' && wfIA !== wfIB,
+    `A=${cI.state.workflows[wfIA]?.sessionId} B=${cI.state.workflows[wfIB]?.sessionId}`)
+  const stB = await TI.get('lrc_status').execute({}, { agent: { id: 'sess-iso-B' } })
+  check('1.10.0 lrc_status 只显示本会话工作流/任务（看不到其它会话的编排与目标）',
+    stB.text.includes(wfIB) && !stB.text.includes(wfIA) && !/会话 A 的独立任务/.test(stB.text) && /会话 B 的独立任务/.test(stB.text) &&
+    (stB.data.workflows ?? []).every((w) => w.id !== wfIA) && (stB.data.workflows ?? []).some((w) => w.id === wfIB) && stB.data.scoped === true,
+    `hasA=${stB.text.includes(wfIA)} hasB=${stB.text.includes(wfIB)} wfs=${JSON.stringify((stB.data.workflows ?? []).map((w) => w.id))}`)
+  const bUpdA = await TI.get('lrc_update_workflow').execute({ workflowId: wfIA, stepId: 's1', status: 'done' }, { agent: { id: 'sess-iso-B' } })
+  check('1.10.0 会话 B 修改会话 A 的工作流 → wrong_session 被拒，A 的步骤未被改动',
+    bUpdA.data?.status === 'wrong_session' && /不属于当前会话/.test(bUpdA.text) && cI.state.workflows[wfIA].steps[0].status === 'pending',
+    `${bUpdA.data?.status} | ${String(bUpdA.text).slice(0, 60)}`)
+  const bDelA = await TI.get('lrc_delegate').execute({ workflowId: wfIA }, { agent: { id: 'sess-iso-B' } })
+  check('1.10.0 会话 B 委托会话 A 的工作流 → wrong_session 被拒，不创建任务',
+    bDelA.data?.status === 'wrong_session' && /不属于当前会话/.test(bDelA.text) && !Object.values(cI.state.jobs ?? {}).some((j) => j.workflowId === wfIA),
+    `${bDelA.data?.status} | ${String(bDelA.text).slice(0, 70)}`)
+  const bAcqA = await TI.get('lrc_acquire').execute({ capability: 'cap_iso', workflowId: wfIA, stepId: 's1' }, { agent: { id: 'sess-iso-B' } })
+  check('1.10.0 会话 B 用 A 的 workflowId 申请资源 → wrong_session', bAcqA.data?.status === 'wrong_session' && !cI.state.leases.gpu, bAcqA.data?.status ?? '')
+  const bDelB = await TI.get('lrc_delegate').execute({ workflowId: wfIB }, { agent: { id: 'sess-iso-B' } })
+  check('1.10.0 会话 B 委托自己的工作流正常接受', bDelB.data?.status === 'accepted' && Boolean(bDelB.data?.jobId), bDelB.data?.status ?? '')
+  // 结束 B 的测试任务，避免其 queued 干扰后续暂停/恢复用例
+  if (bDelB.data?.jobId && cI.state.jobs[bDelB.data.jobId]) {
+    cI._cancelAfterTurn('sess-iso-B')
+    cI.state.jobs[bDelB.data.jobId].status = 'succeeded'
+    cI.state.workflows[wfIB].steps[0].status = 'done'
+    cI._saveState()
+  }
+  // 资源租约：B 不能释放 A 持有的租约
+  const aAcq = await TI.get('lrc_acquire').execute({ capability: 'cap_iso', workflowId: wfIA, stepId: 's1' }, { agent: { id: 'sess-iso-A' } })
+  const bRel = await TI.get('lrc_release').execute({ capability: 'cap_iso' }, { agent: { id: 'sess-iso-B' } })
+  check('1.10.0 租约全局互斥且只能释放本会话的：B 释放 A 持有 → no_lease，A 租约保留',
+    aAcq.data?.status === 'granted' && bRel.data?.status === 'no_lease' && /其它会话占用/.test(bRel.text) && cI.state.leases.gpu?.sessionId === 'sess-iso-A',
+    `acq=${aAcq.data?.status} relB=${bRel.data?.status} holder=${cI.state.leases.gpu?.sessionId}`)
+  await TI.get('lrc_release').execute({ capability: 'cap_iso' }, { agent: { id: 'sess-iso-A' } })
+  // 暂停/恢复只作用于本会话的任务：A 的暂停任务对 B 不可见、不能恢复/暂停
+  const nowIsoIso = new Date().toISOString()
+  cI.state.workflows[wfIA].status = 'paused'; cI.state.workflows[wfIA].steps[0].status = 'paused'
+  cI.state.jobs['job-iso-paused-A'] = { id: 'job-iso-paused-A', workflowId: wfIA, stepId: 's1', capability: 'cap_iso', sessionId: 'sess-iso-A', rootSessionId: 'sess-iso-A', status: 'paused', createdAt: nowIsoIso, pausedAt: nowIsoIso, command: [process.execPath, '-e', 'process.exit(0)'], env: {}, cwd: dirIso, pause: { reason: 'test', queued: false, progress: { current: 1, total: 10 }, checkpoint: { kind: 'none' } } }
+  cI._saveState()
+  const bResumeNoArg = await TI.get('lrc_resume_task').execute({}, { agent: { id: 'sess-iso-B' } })
+  const bResumeA = await TI.get('lrc_resume_task').execute({ jobId: 'job-iso-paused-A' }, { agent: { id: 'sess-iso-B' } })
+  const bPauseA = await TI.get('lrc_pause_task').execute({ jobId: 'job-iso-paused-A' }, { agent: { id: 'sess-iso-B' } })
+  check('1.10.0 会话 B 无参数 lrc_resume_task 不会碰 A 的暂停任务；显式 A 的 jobId → wrong_session',
+    bResumeNoArg.data?.status === 'no_paused_job' && bResumeA.data?.status === 'wrong_session' && bPauseA.data?.status === 'wrong_session' && cI.state.jobs['job-iso-paused-A']?.status === 'paused',
+    `noArg=${bResumeNoArg.data?.status} explicit=${bResumeA.data?.status} pause=${bPauseA.data?.status} job=${cI.state.jobs['job-iso-paused-A']?.status}`)
+  // 子智能体与根会话共享编排作用域（同一用户任务），但其它会话仍然隔离
+  const subIso = makeAgent('sess-iso-sub')
+  subIso.session = { header: { id: 'sess-iso-sub', origin: 'subagent', delegationDepth: 1, parentSession: 'sess-iso-P' } }
+  rigIso.agents.set('sess-iso-sub', subIso)
+  rigIso.ctx.fire('agent/created', { agent: subIso, source: 'startup' })
+  await tick(40)
+  const pSub = await TI.get('lrc_plan_workflow').execute({ goal: '子智能体任务', steps: [{ title: '子步骤', capability: 'cap_iso', phase: 'smoke' }], skipSmoke: true }, { agent: subIso })
+  const wfSub = pSub.data.workflowId
+  const parentUpd = await TI.get('lrc_update_workflow').execute({ workflowId: wfSub, stepId: 's1', status: 'done', note: '父会话代确认' }, { agent: { id: 'sess-iso-P' } })
+  const otherUpd = await TI.get('lrc_update_workflow').execute({ workflowId: wfSub, stepId: 's1', status: 'pending' }, { agent: { id: 'sess-iso-B' } })
+  check('1.10.0 子智能体与其根会话同属一个任务作用域（根会话可更新），其它会话仍 wrong_session',
+    cI.state.workflows[wfSub]?.rootSessionId === 'sess-iso-P' && cI.state.workflows[wfSub]?.steps?.[0]?.status === 'done' && otherUpd.data?.status === 'wrong_session',
+    `root=${cI.state.workflows[wfSub]?.rootSessionId} parentWf=${parentUpd.data?.status} step=${cI.state.workflows[wfSub]?.steps?.[0]?.status} other=${otherUpd.data?.status}`)
+  rmSync(dirIso, { recursive: true, force: true })
   process.env.LRC_NO_DASHBOARD = '1'
   rmSync(dir6, { recursive: true, force: true })
 } finally {

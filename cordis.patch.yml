@@ -49,6 +49,9 @@
         autoRegister: true
         # 资源被占用时：true = 挂起当前会话并保存进度，释放后自动唤醒
         suspendOnConflict: true
+        # 1.10.0：新会话默认**不注入**任何可见消息（能力清单/规则/面板 URL 在系统提示节里，模型可见但不进对话历史）；
+        # 只有显式设为 true 才会在 startup 会话里注入一条“已就绪”用户气泡（会显示在对话中）
+        injectCapabilitySummary: false
         # 授予前审计同组其它能力是否仍在真实运行（防止守护进程复活抢占资源）→ blocked_by_running
         strictGroupAudit: true
         # 资源预检默认只查物理内存；要额外查 nvidia-smi 空闲显存改为 true（阈值在能力声明里配置）

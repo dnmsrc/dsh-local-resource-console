@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.10.0 - 2026-12-31
+
+修复用户反馈：开了新会话发消息时，对话里自动出现一条「【本地资源调度台已就绪】…」用户气泡（插件 `agent/inject` 注入的可见消息，打扰在 dsh 里的其它工作）；并要求**任务编排按会话 id 相互独立、互不干扰**。
+
+- **默认不再向新会话注入可见消息**：`injectCapabilitySummary` 默认改为 `false`（仅显式 `true` 才向 `startup` 会话注入）。已登记能力、使用规则与面板 URL 本来就在系统提示节 `policyText` 里（模型可见、不进对话历史），能力摘要不再需要以用户气泡出现。
+- **会话隔离（编排/任务按会话 id 独立）**：
+  - 工作流记录 `rootSessionId`；子智能体与其根会话共享同一任务作用域（同一用户任务），其它会话之间完全隔离。
+  - `lrc_plan_workflow` 始终绑定调用方会话（忽略显式 `sessionId` 覆盖）；`lrc_status` 只显示本会话的工作流/任务/挂起/租约，其它会话只显示占用概况（不暴露目标、job、workflow 细节）；`lrc_update_workflow` / `lrc_delegate` / `lrc_acquire(workflowId)` 对其它会话的 workflowId 返回 `wrong_session` 并拒绝。
+  - `lrc_pause_task` / `lrc_resume_task` / `lrc_resume_session` 只作用于调用方会话自己的任务/挂起记录（无参数时不再选到其它会话的 paused job）；显式传其它会话的 jobId/workflowId 返回 `wrong_session`。
+  - `lrc_release` 只能释放本会话（含子智能体）持有的租约，不能跨会话释放；租约与等待队列仍全局互斥串行（资源协调不受影响）。
+  - 占位符会话（`current`/`unknown`）只在仅有一个在线 Agent 时才认领，避免多会话时错绑；`resolveSessionId` 改为调用方 Agent 优先。
+- 系统提示新增规则 1.1（会话隔离）；工具描述与返回文案补充 `wrong_session`/`no_workflow` 说明。
+- 自测更新 + 新增：新会话默认不注入、显式开启才注入；工作流按会话绑定、status 隔离、跨会话 update/delegate/acquire 拒绝、跨会话 release 拒绝、跨会话 pause/resume 拒绝、子智能体与根会话共享作用域；`selftest` 160/160、`selfcheck` 25/25、`e2e-dsh` 7/7。
+
+
 ## 1.9.3 - 2026-12-29
 
 修复第二次真实事故（21:11）：`job-my8pqhal-gc2`（wf-my8m437z s3，出画廊 HTML）**exit 0 / 2.6s 成功**，但重启 `local_llm` 两次都报 `启动命令退出码 1`、`start.*.log` 为空、1234 未开放；每轮耗时约 6 分钟（两次尝试 × ~180s+180s），然后唤醒会话 → 模型请求 5 次 `ECONNREFUSED` 整轮失败。
