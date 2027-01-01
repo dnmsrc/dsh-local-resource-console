@@ -49,7 +49,7 @@
 6. **（可选）自测**：零依赖，不占 GPU、不碰真实引擎：
    ```bat
    node test\selfcheck.mjs    :: 25/25
-   node test\selftest.mjs     :: 174/174
+   node test\selftest.mjs     :: 175/175
    node test\e2e-dsh.mjs      :: 7/7（真实 dsh + 独立 DSH_HOME 沙箱 + mock LLM）
    ```
 
@@ -69,6 +69,7 @@
 | 冲突任务完成后恢复并继续 | `lrc_release` 把租约授予等待者并通过 `agent.steer()` 注入恢复消息唤醒；`lrc_resume_session` 可手动兜底 |
 | 动态编排 + 动态调整可执行工作流（**不做固定模板**） | `lrc_plan_workflow { goal, steps }`：会话侧 AI 按用户需求与已登记能力提交步骤（`phase: smoke` 最小量 + `main` 正式）；`lrc_update_workflow` 标记后重算下一步/阻塞/闸门 |
 | 对暂不可行的部分标明边界 | 未声明能力 / 已声明但未探测到应用 / 步骤失败 / 依赖阻塞 → `boundaries` 与每步 `boundary` |
+| **1.10.9**：本地模型推理从约 60 掉到 11.7 tok/s（`expert cache hit 0%`、`resident RAM 仅 12.18GiB`、大量从磁盘 GGUF 读专家）：s2 的 `i2i_delegate_run.sh` 起了常驻 ComfyUI，任务结束后未停，与重启后的 local_llm 同组并存（8188 与 1234 同时开）挤占内存/显存 | 恢复阶段先释放步骤能力：`restoreList` 非空时，步骤能力同组、仍在运行、有 `stopCommand` 且无 `keepAfterTask:true` → 先执行 stopCommand 并等端口关闭（记 `job.released`，失败写 warning）再重启被停能力；本机 profile 给 comfyui 补 `stopCommand=comfyui_console.ps1 stop`；`selftest 175/175` |
 | **1.10.8**：s2 委托 `["bash",".../i2i_delegate_run.sh"]` 退出码 1，日志只有 `WSL ... execvpe(/bin/bash) failed`（`bash` 被解析到 dsh PATH 中的 WindowsApps WSL 启动器，不是脚本缺失）；且失败后默认静默不唤醒，会话不继续 | `_cmdArray` 解析 `bash` 跳过 WSL 启动器（WindowsApps/System32），顺序：`LRC_BASH_PATH` → 插件 `config.bashPath` → PATH 非 WSL bash → `git.exe` 推断 → 常见 Git 位置/各盘 Program Files\Git；`_checkCommand` 对 WSL 启动器给出明确提示；**失败默认也 steer 唤醒会话**（`wakeOnFinish:'always'` 新默认），失败文案附根因/建议/日志并要求先诊断、仅首次可修复时重试一次、否则汇报等待；`selftest 174/174` |
 | **1.10.7**：i2i 出图任务全程用 `ops_bash` 跑自写脚本（`comfyui_console.ps1 start|to-llm` + `curl /unload` 卸显存→跑图→`to-llm` 重启模型），没调用调度台编排；`read_image` 后下一次带图模型请求撞上模型被卸载/重启窗口 → `400 the picture reader is not running` 本轮失败 | 系统提示新增规则 7.3（通用措辞）：切换资源占用只能用 `lrc_plan_workflow` + `lrc_delegate`；禁止在 ops_bash / 自写脚本 / 后台任务里调控制台/切换脚本、HTTP 卸载端点、启停脚本；占用资源的脚本本身作为能力步骤 `runCommand` 交给 lrc_delegate；`selftest 170/170` |
 | **1.10.6**：s4 拼表成功（27 份）后 AI 绕过调度台补采缺的 3 档 B 图 → 加载模型报页面文件不足 `os error 1455`（Strata 常驻 46.84GiB + ai-toolkit 加载争 commit memory）→ AI 自行用脚本 `stop_strata.ps1 → 补采 → start_strata.ps1` 停掉 Strata → 自己的本地模型请求 `ECONNREFUSED` ×5，本轮及随后后台通知触发的新轮连续失败 | 规则 7.1 强化：**无论理由**（1455/显存内存不足/排查/验证）禁止在会话 / `ops_bash` 里手工启停本会话依赖服务及启停脚本，改走 `lrc_delegate` 由插件停/启，误停先用 `startCommand` 恢复；任务结束恢复阶段被停能力仍不健康（`healthy:false`）时成功通知降级 `inject`（不 steer，避免必定的 ECONNREFUSED）；`selftest 169/169` |
@@ -129,7 +130,7 @@ dsh plugin --profile desktop add .
 ```
 
 - **更新**：`git pull` → 重启 dsh（link 安装，重启加载新代码）→ `curl http://127.0.0.1:8790/api/ping` 核对 `version`。
-- **发版流程**：改版本号与 CHANGELOG → `node test/selfcheck.mjs` 25/25、`node test/selftest.mjs` 174/174、`node test/e2e-dsh.mjs` 7/7 → `git add -A && git commit && git tag vX.Y.Z` → `git push --follow-tags`。
+- **发版流程**：改版本号与 CHANGELOG → `node test/selfcheck.mjs` 25/25、`node test/selftest.mjs` 175/175、`node test/e2e-dsh.mjs` 7/7 → `git add -A && git commit && git tag vX.Y.Z` → `git push --follow-tags`。
 - 版本以 git tag 标记（`git tag -l`）；`test-home/`、`node_modules/` 已在 `.gitignore`（其中含指向本机 `~/.dsh` 的目录联接，切勿入库）。
 
 ### 方式 B：不安装，临时用 `--patch`
@@ -354,7 +355,7 @@ lrc_plan_workflow {
 ```bat
 cd C:\path\to\dsh-local-resource-console
 node test/selfcheck.mjs     :: 结构自检（文件、manifest、导出）
-node test/selftest.mjs      :: mock 宿主全流程单测（174 项：声明/探测/登记、工作流与边界、互斥、挂起/唤醒、动态调整；1.1.0 运行态审计、资源预检、释放复检、失败分类、status 漂移；1.2.0 delegate 闭环、动态编排、smoke 闸门；1.2.1 delegate dryRun 预演、命令静态校验、残留 running 步骤提示、status 等待队列行修复；1.3.0 状态面板；1.3.1 liveTail/实时端口；1.4.0 训练进度解析；1.4.1 仅 startup 注入/旧会话不打扰、离线 prober 隔离；1.5.0 面板按需启动；1.6.0 等 Agent idle 再停模型、sessionId 占位符纠正、委托失败自动标 failed；1.6.1 启动不自动开面板、陈旧工作流不算活动；1.6.2 任务开始时主动弹浏览器、静默启动后补弹且不重复；1.6.3 概览只按当前活动工作流判定、旧失败/残留不污染；1.6.4 端口已有面板默认复用、测试全程禁弹浏览器；1.7.0 根因提取与新分类、run.log 进度回退、完成态判定、ping startedAt、重复委托拒绝、失败根因写回、启动自愈、跨版本不复用；1.8.0 暂停/恢复：检查点发现与校验、参数追加、--resume 预算修正、续跑规划、暂停全流程/概览 paused/控制端点、恢复自动清理（stopCommand 与端口结束进程树）、续跑落地与重开 local_llm；1.8.1 启动时已有 paused 任务也启动面板；1.8.2 收紧为启动永不弹窗（paused 仅静默起服务）且仅会话真正调用 lrc_* 工具/有运行中任务时才唤起界面；1.8.3 子智能体委托安静窗口、全局 Agent 空闲检查、唤醒优先根会话、ComfyUI 校验错误分类；1.10.1 任务结束默认非唤醒式通知；1.10.2 默认完全静默；1.10.3 成功结束默认 steer 唤醒继续、失败结束静默不自动重试；1.9.0 通用化：无固定流程模板、自定义能力 id 可声明/编排、内置模板无本机路径/阈值、策略/文案不含特定软件名；1.9.1 _spawnStage 不再被后台孙进程持有 stdio 拖死（600ms 收尾）、重启失败自动重试 restoreRetries；1.9.2 面板活动工作流不再被历史 paused 盖住，步骤 job 已成功但未标 done 时给出 waiting 提示；1.9.3 超时强杀保留 timedOut 标记/明确超时错误，避免多等一轮且不误报退出码；1.10.0 默认不再向新会话注入可见消息、编排/任务按会话 id 隔离（status 只显示本会话、跨会话 update/delegate/acquire 返回 wrong_session、跨会话 release/pause/resume 拒绝、子智能体与根会话共享作用域）；1.10.1 任务结束默认非唤醒式 inject 通知（不自动开启新一轮）、通知文案去指令化、系统提示加“用户当前明确指令”约束；1.10.2 任务结束默认完全静默；1.10.3 成功结束默认 steer 唤醒继续已授权流程、失败结束静默不自动重试，面板不再把“job 成功待标 done”误报为中断；1.10.4 ai-toolkit 配置驱动原生续跑（检查点/optimizer 元数据发现）、恢复前重新发现检查点、恢复任务延迟到 Agent 空闲后启动；1.10.5 恢复首步 `600/6000 [00:00<?, ?it/s]`（`?` 速率/ETA）解析不回退旧进度行、不编造速率/ETA；1.10.6 被停能力重启后仍未就绪时成功通知降级 `inject`（不 steer 避免 ECONNREFUSED）、规则 7.1 强化禁止任何理由手工启停会话依赖服务（含 os error 1455 改走 `lrc_delegate`）；1.10.7 规则 7.3 禁止用控制台/切换脚本、HTTP 卸载端点或后台脚本手工改变资源占用（改走 lrc_delegate）；1.10.8 bash 解析跳过 WSL 启动器（WindowsApps/System32 bash.exe）并支持插件 `config.bashPath`，失败结束默认也 steer 唤醒会话（失败文案附根因/建议/日志，仅首次可修复时重试一次，否则汇报等待））
+node test/selftest.mjs      :: mock 宿主全流程单测（175 项：声明/探测/登记、工作流与边界、互斥、挂起/唤醒、动态调整；1.1.0 运行态审计、资源预检、释放复检、失败分类、status 漂移；1.2.0 delegate 闭环、动态编排、smoke 闸门；1.2.1 delegate dryRun 预演、命令静态校验、残留 running 步骤提示、status 等待队列行修复；1.3.0 状态面板；1.3.1 liveTail/实时端口；1.4.0 训练进度解析；1.4.1 仅 startup 注入/旧会话不打扰、离线 prober 隔离；1.5.0 面板按需启动；1.6.0 等 Agent idle 再停模型、sessionId 占位符纠正、委托失败自动标 failed；1.6.1 启动不自动开面板、陈旧工作流不算活动；1.6.2 任务开始时主动弹浏览器、静默启动后补弹且不重复；1.6.3 概览只按当前活动工作流判定、旧失败/残留不污染；1.6.4 端口已有面板默认复用、测试全程禁弹浏览器；1.7.0 根因提取与新分类、run.log 进度回退、完成态判定、ping startedAt、重复委托拒绝、失败根因写回、启动自愈、跨版本不复用；1.8.0 暂停/恢复：检查点发现与校验、参数追加、--resume 预算修正、续跑规划、暂停全流程/概览 paused/控制端点、恢复自动清理（stopCommand 与端口结束进程树）、续跑落地与重开 local_llm；1.8.1 启动时已有 paused 任务也启动面板；1.8.2 收紧为启动永不弹窗（paused 仅静默起服务）且仅会话真正调用 lrc_* 工具/有运行中任务时才唤起界面；1.8.3 子智能体委托安静窗口、全局 Agent 空闲检查、唤醒优先根会话、ComfyUI 校验错误分类；1.10.1 任务结束默认非唤醒式通知；1.10.2 默认完全静默；1.10.3 成功结束默认 steer 唤醒继续、失败结束静默不自动重试；1.9.0 通用化：无固定流程模板、自定义能力 id 可声明/编排、内置模板无本机路径/阈值、策略/文案不含特定软件名；1.9.1 _spawnStage 不再被后台孙进程持有 stdio 拖死（600ms 收尾）、重启失败自动重试 restoreRetries；1.9.2 面板活动工作流不再被历史 paused 盖住，步骤 job 已成功但未标 done 时给出 waiting 提示；1.9.3 超时强杀保留 timedOut 标记/明确超时错误，避免多等一轮且不误报退出码；1.10.0 默认不再向新会话注入可见消息、编排/任务按会话 id 隔离（status 只显示本会话、跨会话 update/delegate/acquire 返回 wrong_session、跨会话 release/pause/resume 拒绝、子智能体与根会话共享作用域）；1.10.1 任务结束默认非唤醒式 inject 通知（不自动开启新一轮）、通知文案去指令化、系统提示加“用户当前明确指令”约束；1.10.2 任务结束默认完全静默；1.10.3 成功结束默认 steer 唤醒继续已授权流程、失败结束静默不自动重试，面板不再把“job 成功待标 done”误报为中断；1.10.4 ai-toolkit 配置驱动原生续跑（检查点/optimizer 元数据发现）、恢复前重新发现检查点、恢复任务延迟到 Agent 空闲后启动；1.10.5 恢复首步 `600/6000 [00:00<?, ?it/s]`（`?` 速率/ETA）解析不回退旧进度行、不编造速率/ETA；1.10.6 被停能力重启后仍未就绪时成功通知降级 `inject`（不 steer 避免 ECONNREFUSED）、规则 7.1 强化禁止任何理由手工启停会话依赖服务（含 os error 1455 改走 `lrc_delegate`）；1.10.7 规则 7.3 禁止用控制台/切换脚本、HTTP 卸载端点或后台脚本手工改变资源占用（改走 lrc_delegate）；1.10.8 bash 解析跳过 WSL 启动器（WindowsApps/System32 bash.exe）并支持插件 `config.bashPath`，失败结束默认也 steer 唤醒会话（失败文案附根因/建议/日志，仅首次可修复时重试一次，否则汇报等待）；1.10.9 恢复被停能力前先执行步骤能力的 `stopCommand` 释放其占用的显存/内存（`keepAfterTask:true` 可保留常驻））
 node test/e2e-dsh.mjs       :: 真实 dsh + 独立 DSH_HOME 沙箱 + mock LLM（不占 GPU、不碰 ~/.dsh）
 node test/mock-llm.mjs 8791 :: 只起 mock LLM 供手工调试
 ```
@@ -365,7 +366,7 @@ node test/mock-llm.mjs 8791 :: 只起 mock LLM 供手工调试
 3. 以 `DSH_HOME=test-home` 运行 `dsh --profile headless --patch test/e2e-mock.patch.yml "请查询本地资源调度台状态并汇报"`；
 4. 断言：会话 exit 0、输出 `MOCK_FINAL: 已调用 lrc_status 并收到结果`、日志无加载/重复注册告警、`test-home/data/.../registry.json` 已由初始化探测写入 `local_llm` 与 `comfyui` 的应用位置。
 
-> 实测结果（1.10.8，2027-01-01）：selfcheck **25/25**；selftest **174/174**；e2e-dsh **7/7**（使用隔离的 test-home 与自建临时能力目录，不依赖本机任何应用路径）。
+> 实测结果（1.10.9，2027-01-01）：selfcheck **25/25**；selftest **175/175**；e2e-dsh **7/7**（使用隔离的 test-home 与自建临时能力目录，不依赖本机任何应用路径）。
 
 ## 边界与已知限制（如实）
 
@@ -398,7 +399,7 @@ dsh-local-resource-console/
     AI_INSTALL_AUTOMATION.md  给另一个 AI 的「沙盒验证 → 安装 → 核对」任务正文
   test/
     selfcheck.mjs       结构自检
-    selftest.mjs        mock 宿主全流程自测（174 项）
+    selftest.mjs        mock 宿主全流程自测（175 项）
     dashboard-preview.mjs  用真实 state 副本起预览面板（不修改源数据）
     e2e-dsh.mjs         真实 dsh + 独立 DSH_HOME + mock LLM 端到端
     mock-llm.mjs        OpenAI 兼容 mock LLM（可独立运行）

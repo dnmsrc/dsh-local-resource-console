@@ -1358,6 +1358,51 @@ try {
     `status=${jSD.status} mode=${jSD.wakeMode} ok=${jSD.wakeOk} steered=${agentSD.steered.length} injected=${agentSD.injected.length} warns=${JSON.stringify(jSD.warnings)}`)
   rmSync(dirSD, { recursive: true, force: true })
 
+  // ---------- 22a2. 1.10.9：恢复被停能力（本地模型）前先释放本任务的步骤能力（常驻服务），避免恢复后两者抢显存/内存 ----------
+  const dirRL = mkdtempSync(join(tmpdir(), 'lrc-release-step-'))
+  const upLocalRL = join(dirRL, 'local.up')
+  const stepUpRL = join(dirRL, 'step.up')
+  const stepStopRL = join(dirRL, 'step.stopped')
+  writeFileSync(upLocalRL, '1') // 初始：local_llm 在运行 → 任务开始时应被停让位、结束后恢复
+  const proberRL = {
+    exists: () => true, isDir: () => true,
+    tcp: async (p) => {
+      const n = Number(p)
+      if (n === 7777) return existsSync(upLocalRL)
+      if (n === 7788) return existsSync(stepUpRL) && !existsSync(stepStopRL)
+      return false
+    },
+    http: async () => ({ ok: false, status: 0 }),
+  }
+  const rigRL = makeCtx(); const agentRL = makeAgent('sess-RL'); rigRL.agents.set('sess-RL', agentRL)
+  apply(rigRL.ctx, {
+    dataDir: dirRL, dashboard: { enabled: false },
+    declaredCapabilities: [
+      { id: 'svc_local', kind: 'llm', paths: [dirRL], ports: [7777], freedRamMb: 1000,
+        stopCommand: [process.execPath, '-e', "require('fs').unlinkSync(process.argv[1])", upLocalRL],
+        startCommand: [process.execPath, '-e', "require('fs').writeFileSync(process.argv[1],'1')", upLocalRL] },
+      { id: 'svc_step', paths: [dirRL], ports: [7788],
+        runCommand: [process.execPath, '-e', "require('fs').writeFileSync(process.argv[1],'1')", stepUpRL],
+        stopCommand: [process.execPath, '-e', "require('fs').writeFileSync(process.argv[1],'1')", stepStopRL] },
+    ],
+    autoProbe: true, probeTimeoutMs: 40, __prober: proberRL,
+    __resourcesProvider: async () => ({ totalRamMb: 65536, freeRamMb: 50000, gpuFreeMb: 12000 }),
+    delegate: { fallbackMs: 30, settleMs: 0, stopWaitSec: 0.1, startTimeoutSec: 5, readyTimeoutSec: 0.25, restoreRetries: 0, stopTimeoutSec: 5, runTimeoutSec: 10 },
+  })
+  await tick(120)
+  const TRL = rigRL.tools
+  const pRL = await TRL.get('lrc_plan_workflow').execute({ goal: '释放步骤能力测试', steps: [{ title: '出图', capability: 'svc_step', phase: 'smoke' }], skipSmoke: true }, { agent: { id: 'sess-RL' } })
+  const dRL = await TRL.get('lrc_delegate').execute({ workflowId: pRL.data.workflowId, stepId: 's1' }, { agent: { id: 'sess-RL' } })
+  rigRL.ctx.__lrc.notifyTurnEnd('sess-RL')
+  const doneRL = await waitFor(() => { const j = rigRL.ctx.__lrc.state.jobs[dRL.data.jobId]; return j && (j.status === 'succeeded' || j.status === 'failed') }, 9000, 60)
+  const jRL = rigRL.ctx.__lrc.state.jobs[dRL.data.jobId] ?? {}
+  check('1.10.9 恢复被停能力前先释放步骤能力（stopCommand）：避免恢复后的本地模型与常驻服务抢显存/内存',
+    Boolean(doneRL) && jRL.status === 'succeeded' && existsSync(stepStopRL) && existsSync(upLocalRL) &&
+    (jRL.released ?? []).some((r) => r.capability === 'svc_step' && r.ok === true) &&
+    (jRL.restarts ?? []).some((r) => r.capability === 'svc_local' && r.healthy === true),
+    `status=${jRL.status} released=${JSON.stringify(jRL.released)} restarts=${JSON.stringify((jRL.restarts ?? []).map((r) => [r.capability, r.healthy]))}`)
+  rmSync(dirRL, { recursive: true, force: true })
+
   // ---------- 22b. 1.10.3：成功结束默认自动唤醒（继续已授权流程）；失败结束默认静默（不唤醒/不注入，防自动重试）；injectOnFinish/wakeOnFinish 可覆盖 ----------
   const mkNotifyRig = (suffix, { extraDelegate = {}, runCode = 'process.exit(0)' } = {}) => {
     const dir = mkdtempSync(join(tmpdir(), `lrc-notify-${suffix}-`))

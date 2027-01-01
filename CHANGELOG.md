@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.10.9 - 2027-01-01
+
+修复用户反馈「本地模型推理变慢（约 11.7 tok/s）」：查 Strata 引擎日志（`C:\Users\QQ\AppData\Local\Strata\launch\ud-q4_k_xl-256k.engine.log`）与插件 state/面板：
+
+- 15:00 起 Strata 生成仅 11.7 tok/s：`decode expert cache hit rate: 0.0% (0 hits / 266805 lookups)`、`resident RAM: 12.18 GiB of experts in RAM, 0 exchanged with the VRAM tier, 273069 blob reads from the file`（专家大量从磁盘 GGUF 读）；正常应为 ~99.6% 命中（12-31 日志）。
+- 根因是**编排收尾没有释放步骤能力**：14:52:58–14:54:42 的 s2 委托（comfyui，`i2i_delegate_run.sh` 内 `comfyui_console.ps1 start` 启动常驻 ComfyUI）结束时，插件只「重启被停的 local_llm」（stops/restarts 均正常），没有停掉 ComfyUI（8188 仍在监听，占约 4.5GB 内存 + 显存）；两者同组 gpu 却并存（1234 与 8188 同时开）→ local_llm 重启时可用内存紧张，expert RAM 池只分到 12.18 GiB → 0% 命中、读磁盘专家，速度掉到约 1/5。
+- 修复：
+  - **`lib/engine.js` 恢复阶段先释放步骤能力**：`restoreList` 非空（要重启被停能力）且 `delegate.stopStepCapBeforeRestore !== false` 时，在重启前对 `job.capability`（本任务步骤能力）——若与 restore 能力同组、当前仍在运行（端口探测）、配置了 `stopCommand` 且未声明 `keepAfterTask: true`——执行 stopCommand 并等端口关闭，记录 `job.released`；未释放成功写 warning。释放显存/内存后再重启本地模型。
+  - 本机 dsh profile 给 `comfyui` 补 `stopCommand`（`comfyui_console.ps1 stop`，只停 ComfyUI）；下次 s2 完成会先停 ComfyUI 再重启 local_llm。
+  - `cordis.patch.yml` 注释补充 `stopStepCapBeforeRestore` / `keepAfterTask` 说明。
+- 测试：新增 1.10.9 回归（local_llm 运行中被停让位→任务运行 svc_step 拉起 7788→结束时断言先执行 svc_step.stopCommand（released.ok=true）、再重启 svc_local healthy）；`selftest 175/175`、`selfcheck 25/25`、`e2e-dsh 7/7`。
+- 现场：已手动停掉旧 Strata（12.18GiB 池）与残留 ComfyUI，待内存空闲后重启 Strata 让 expert RAM 池恢复（约 40s 就绪）；当前 dsh 进程仍是 1.10.8，需重启加载 1.10.9 后同类任务结束才会自动释放 ComfyUI。
+
+
 ## 1.10.8 - 2027-01-01
 
 修复用户反馈：面板显示「步骤 s2 退出码 1（runCommand 退出码 1）」且**失败后会话没有继续**。查 `wf-mycma8zk-tess` / `job-mycmayi7-bh6`（s2，comfyui，runCommand `["bash",".../i2i_delegate_run.sh"]`）：

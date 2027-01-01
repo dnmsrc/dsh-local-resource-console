@@ -64,6 +64,7 @@
         #   maxBusyWaitSec: 180     # 任一在线会话 Agent 仍 running 时最多等多久（秒），超过才带警告继续
         #   stopTimeoutSec: 120
         #   stopWaitSec: 20
+        #   stopStepCapBeforeRestore: true  # 1.10.9：恢复被停能力前，若步骤能力（同组、有 stopCommand）仍在运行则先停它释放显存/内存；能力可声明 keepAfterTask:true 保持常驻
         #   startTimeoutSec: 180
         #   readyTimeoutSec: 180
         #   runTimeoutSec: 28800    # 默认 8h；0 = 不超时（按任务耗时配置足够大）
