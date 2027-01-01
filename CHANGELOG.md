@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.10.7 - 2027-01-01
+
+修复用户反馈：14:12 正在做的 i2i 出图任务**没有调用本地资源调度台编排**，且会话中途停止（`400 invalid_request_error: the picture reader is not running`）。查会话日志 turn 215/216 与自写脚本：
+
+- AI 全程用 `ops_bash` 直接跑 `lora训练学习/_tools/run_i2i_test.sh`：`comfyui_console.ps1 start|to-llm` 起停 ComfyUI/Strata + `curl /unload?wait=1` 卸载 Strata 显存 → 跑图 → `to-llm` 重启模型引擎，**完全没有调用 `lrc_*` 调度台**（无 lrc_plan_workflow / lrc_delegate / 租约；面板仍是上个 v11 工作流 done）。
+- turn 215 step 48 `read_image(char_00001_.png)` 后，下一次模型请求（带图）正好撞上后台脚本 /unload / to-llm 重启 Strata 的空窗（读图组件被卸载）→ 400 `the picture reader is not running` → 本轮失败（会话停止）。14:12:46 engine 已由 to-llm 重启（strata-vision tower 加载）、14:13:04 后台任务结束注入触发 turn 216 → 会话已自动继续（14:14 在修 SaveImageAdvanced 的 `format` 校验）。
+
+修复/加固：
+
+- **系统提示新增规则 7.3（`lib/index.js`，通用措辞不绑定软件）**：需要切换本地资源占用（停/启某能力腾显存或内存、或运行占用 GPU 的步骤）时**只能**用 `lrc_plan_workflow` + `lrc_delegate` 委托；**禁止**在 `ops_bash` / 自写脚本 / 后台任务里直接调用各能力自带的控制台/切换脚本、HTTP 卸载端点、启停脚本等手工改变资源状态（即使脚本里附带“跑完切回模型”）；需要跑图/采样/训练等占用资源的脚本时，把脚本本身作为对应能力步骤的 `runCommand` 交给 lrc_delegate（插件停/启本地模型、等 Agent 空闲后再跑），不要把“先卸载模型再跑、跑完重启模型”的切换逻辑写进自写脚本。
+- 测试：新增 7.3 规则存在性与通用性断言（policy 仍不含特定软件名）；`selftest 170/170`、`selfcheck 25/25`、`e2e-dsh 7/7`。
+- 提示：1.10.5 / 1.10.6 / 1.10.7 都需重启 dsh 才加载（当前 dsh 仍是 1.10.4）；等会话当前回合结束/空闲后再重启。也可在会话里明确要求把 i2i 流程改用 lrc 编排（能力 comfyui 步骤 `runCommand = python i2i_api_run.py`）。
+
+
 ## 1.10.6 - 2027-01-01
 
 修复用户反馈「再次失败、还是没修复好」：2027-01-01 11:28–11:44 会话连续两次 `ECONNREFUSED`（本轮运行失败 + 后台任务状态更新触发的下一轮又失败）。查会话日志（`session-a5337ec4` turn 203 + 各进程/日志）：s4 拼表成功（27 份，`ab_000800..006000.jpg`）后，AI 想补齐缺的 3 档 B 图（200/400/600 步，`cmp_v11_ab.py regen`），未走调度台、用 `ops_bash` 直接跑补采 → 加载 Krea2 时 `OSError: 页面文件太小，无法完成操作 (os error 1455)`（Strata 本地模型常驻约 46.84 GiB commit + ai-toolkit 加载模型争 commit memory，不是显存 OOM）；随后 AI 自行起后台脚本 `stop_strata.ps1 → regen → start_strata.ps1`，Strata 被停后它自己的本地模型请求立刻 `ECONNREFUSED` ×5，本轮失败；后台任务状态更新注入又触发新一轮模型请求再次失败；后台补采三档（每档约 40+ 分钟）期间 Strata 一直关着。

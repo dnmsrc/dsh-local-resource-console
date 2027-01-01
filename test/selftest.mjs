@@ -119,6 +119,8 @@ try {
   check('注册了 agent/created 钩子', (handlers.get('agent/created')?.length ?? 0) === 1)
   const policy0 = sections[0].text()
   check('系统提示说明必须走调度台且通用（不绑定特定软件）', /lrc_plan_workflow/.test(policy0) && /禁止绕过调度台/.test(policy0) && !/Strata|ComfyUI|LoRA/.test(policy0))
+  check('1.10.7 规则 7.3：禁止用控制台/切换脚本、卸载端点或后台脚本手工改变资源占用',
+    /7\.3/.test(policy0) && /控制台\/切换脚本/.test(policy0) && /HTTP 卸载端点/.test(policy0) && /后台任务里直接调用/.test(policy0) && !/Strata|ComfyUI|LoRA/.test(policy0))
 
   // ---------- 2. 声明 + 探测 + 登记 ----------
   const decl = tools.get('lrc_declare_capabilities')
