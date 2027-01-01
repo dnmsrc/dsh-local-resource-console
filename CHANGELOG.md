@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.10.8 - 2027-01-01
+
+修复用户反馈：面板显示「步骤 s2 退出码 1（runCommand 退出码 1）」且**失败后会话没有继续**。查 `wf-mycma8zk-tess` / `job-mycmayi7-bh6`（s2，comfyui，runCommand `["bash",".../i2i_delegate_run.sh"]`）：
+
+1. **bash 解析命中了 WSL 启动器**（失败根因，插件 bug）：`job.run.log` 只有 `wsl: … <3>WSL (12 - Relay) ERROR: CreateProcessCommon:818: execvpe(/bin/bash) failed: No such file or directory`——不是脚本缺失。`_cmdArray` 解析 `'bash'` 时用 `_whichSync('bash')` 取 PATH 里第一个 bash，命中 dsh 进程 PATH 中的 `WindowsApps\bash.exe`（WSL 启动器，本机未装 WSL 发行版），而本机 Git Bash 在 `D:\Program Files\Git\bin\bash.exe`（旧逻辑只查 `C:\Program Files`、`LOCALAPPDATA\Programs`，查不到即回退）。
+2. **失败结束默认静默**（1.10.3 起为防自动重试）：失败后不唤醒会话，AI 不知道失败 → 用户感觉「失败了也没有继续」。
+
+修复/优化：
+
+- **`lib/engine.js` bash 解析**：新增 `_isWslBash`（识别 `WindowsApps\bash.exe`、`Windows\System32|SysWOW64\bash.exe`）；`_cmdArray('bash')` 顺序改为 `LRC_BASH_PATH` → 插件配置 `bashPath` →（win32）PATH 中非 WSL 的 `bash.exe` → 由 PATH 的 `git.exe` 推断 Git 根目录 → `Program Files / ProgramFiles(x86) / LOCALAPPDATA\Programs / scoop / 各磁盘 Program Files\Git` → `_whichSync` 非 WSL bash；`_checkCommand` 若解析到 WSL 启动器会给出明确提示（配置 `bashPath`/`LRC_BASH_PATH` 或改 python/powershell）。本机 profile 已配置 `bashPath: D:/Program Files/Git/bin/bash.exe`。
+- **失败默认也唤醒会话**：通知默认 `wakeOnFinish:'always'`（成功/失败都 steer 唤醒）；失败通知含退出码、失败原因/失败类型/建议/日志路径，文案指示：「先定位根因；属命令/路径/环境等可明确修复问题且用户此前已要求跑通该流程时，修复后 `lrc_update_workflow` 标 pending 并重新 `lrc_delegate` 重试一次（同一失败不要反复自动重试）；根因不明/已重试过/用户要求等待时汇报并等待。可显式 `wakeOnFinish:'success'`（仅成功唤醒、失败静默，1.10.3 旧默认）或 `'never'`/false（全静默）；`injectOnFinish:true` 只注入不唤醒。
+- 系统提示规则 8/10 同步更新（失败默认唤醒；首次失败在修好明确根因后可重试一次）；默认配置模板 `cordis.patch.yml` 注释更新并加 `bashPath` 说明。
+- 测试：新增 1.10.8 断言——`_cmdArray` 跳过 PATH 中伪造的 WindowsApps bash、解析到非 WSL bash、规则 8 含失败默认唤醒、默认失败 wake（文案含「重试一次/不要反复自动重试」）、显式 `wakeOnFinish:'success'` 失败静默；`selftest 174/174`、`selfcheck 25/25`、`e2e-dsh 7/7`。
+- 现场：插件已按 restore 重启 local_llm（`1234` healthy）；ComfyUI `8188` 未监听（s2 尚未跑成功）。重启 dsh 加载 1.10.8 后，在会话里让 AI 将 s2 标 pending 重新 `lrc_delegate` 即可用 Git Bash 跑 `i2i_delegate_run.sh`；不重启也可让 AI 把 s2 的 runCommand 换成 python/powershell 包装立即重试。
+
+
 ## 1.10.7 - 2027-01-01
 
 修复用户反馈：14:12 正在做的 i2i 出图任务**没有调用本地资源调度台编排**，且会话中途停止（`400 invalid_request_error: the picture reader is not running`）。查会话日志 turn 215/216 与自写脚本：

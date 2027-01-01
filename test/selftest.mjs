@@ -121,6 +121,25 @@ try {
   check('系统提示说明必须走调度台且通用（不绑定特定软件）', /lrc_plan_workflow/.test(policy0) && /禁止绕过调度台/.test(policy0) && !/Strata|ComfyUI|LoRA/.test(policy0))
   check('1.10.7 规则 7.3：禁止用控制台/切换脚本、卸载端点或后台脚本手工改变资源占用',
     /7\.3/.test(policy0) && /控制台\/切换脚本/.test(policy0) && /HTTP 卸载端点/.test(policy0) && /后台任务里直接调用/.test(policy0) && !/Strata|ComfyUI|LoRA/.test(policy0))
+  check('1.10.8 规则 8 说明失败默认也唤醒会话（限首次可修复时重试一次）', /失败\*\*结束默认也会唤醒会话/.test(policy0) && /重试一次/.test(policy0) && /wakeOnFinish/.test(policy0))
+  // 1.10.8：Windows 下 'bash' 命令解析必须跳过 WSL 启动器（WindowsApps\bash.exe / System32\bash.exe），选真实 Git Bash
+  if (process.platform === 'win32') {
+    const fakeWslRoot = mkdtempSync(join(tmpdir(), 'lrc-wslbash-'))
+    const waDir = join(fakeWslRoot, 'WindowsApps'); mkdirSync(waDir, { recursive: true })
+    const waBash = join(waDir, 'bash.exe'); writeFileSync(waBash, '')
+    const oldPathW = process.env.PATH
+    try {
+      process.env.PATH = waDir
+      const gotW = ctx.__lrc._cmdArray(['bash', 'x.sh'])
+      check('1.10.8 _cmdArray 跳过 PATH 中的 WSL bash 启动器（WindowsApps\\bash.exe）', gotW[0] !== waBash && !ctx.__lrc._isWslBash(gotW[0]), `${gotW[0]}`)
+      process.env.PATH = oldPathW
+      const gotN = ctx.__lrc._cmdArray(['bash', 'x.sh'])
+      check('1.10.8 _cmdArray 解析到非 WSL bash（Git Bash 或保留 bash）', !ctx.__lrc._isWslBash(gotN[0]), `${gotN[0]}`)
+    } finally { process.env.PATH = oldPathW; rmSync(fakeWslRoot, { recursive: true, force: true }) }
+  } else {
+    check('1.10.8 _isWslBash 识别 WindowsApps/System32 的 bash（平台无关正则）', ctx.__lrc._isWslBash('C:\\Users\\u\\AppData\\Local\\Microsoft\\WindowsApps\\bash.exe') && ctx.__lrc._isWslBash('C:\\Windows\\System32\\bash.exe') && !ctx.__lrc._isWslBash('/usr/bin/bash'))
+    check('1.10.8 _cmdArray 非 Windows 透传 bash', ctx.__lrc._cmdArray(['bash', 'x.sh'])[0] === 'bash' || !ctx.__lrc._isWslBash(ctx.__lrc._cmdArray(['bash', 'x.sh'])[0]))
+  }
 
   // ---------- 2. 声明 + 探测 + 登记 ----------
   const decl = tools.get('lrc_declare_capabilities')
@@ -1373,15 +1392,25 @@ try {
     `mode=${outW.job.wakeMode} ok=${outW.job.wakeOk} steered=${rW.agent.steered.length} injected=${rW.agent.injected.length}`)
   rmSync(rW.dir, { recursive: true, force: true })
 
-  // 默认：失败 → 静默（不 steer 不 inject），步骤自动标 failed，避免自动重试
+  // 1.10.8：默认失败也唤醒会话（steer），文案要求先诊断根因、最多重试一次、否则汇报等待；步骤自动标 failed
   const rWF = mkNotifyRig('WF', { runCode: 'process.exit(3)' })
   const outWF = await runNotify(rWF)
-  check('1.10.3 默认：失败结束静默（不 steer 不 inject），步骤自动标 failed（不自动重试）',
-    outWF.done && outWF.job.status === 'failed' && outWF.job.wakeMode === 'silent' && outWF.job.wakeOk === null &&
-    rWF.agent.steered.length === 0 && rWF.agent.injected.length === 0 &&
+  const noteWF = rWF.agent.steered.at(-1)?.content?.[0]?.text ?? ''
+  check('1.10.8 默认：失败结束也唤醒会话（steer），步骤自动标 failed，文案要求诊断/最多重试一次/否则汇报等待',
+    outWF.done && outWF.job.status === 'failed' && outWF.job.wakeMode === 'wake' && outWF.job.wakeOk === true &&
+    rWF.agent.steered.length === 1 && rWF.agent.injected.length === 0 &&
+    /委托任务已结束/.test(noteWF) && /任务失败/.test(noteWF) && /重试一次/.test(noteWF) && /不要反复自动重试/.test(noteWF) &&
     rWF.rig.ctx.__lrc.state.workflows[outWF.job.workflowId]?.steps?.[0]?.status === 'failed',
     `mode=${outWF.job.wakeMode} ok=${outWF.job.wakeOk} steered=${rWF.agent.steered.length} injected=${rWF.agent.injected.length}`)
   rmSync(rWF.dir, { recursive: true, force: true })
+
+  // 显式 wakeOnFinish:'success' → 只成功唤醒，失败仍静默（保留 1.10.3 的旧默认行为可选）
+  const rWS = mkNotifyRig('WS', { runCode: 'process.exit(3)', extraDelegate: { wakeOnFinish: 'success' } })
+  const outWS = await runNotify(rWS)
+  check('1.10.8 显式 wakeOnFinish:"success"：失败结束静默（不 steer 不 inject）',
+    outWS.done && outWS.job.status === 'failed' && outWS.job.wakeMode === 'silent' && rWS.agent.steered.length === 0 && rWS.agent.injected.length === 0,
+    `mode=${outWS.job.wakeMode} steered=${rWS.agent.steered.length} injected=${rWS.agent.injected.length}`)
+  rmSync(rWS.dir, { recursive: true, force: true })
 
   // 成功但显式 wakeOnFinish:false → 静默；显式 injectOnFinish:true → 只 inject 不 steer
   const rW0 = mkNotifyRig('W0', { extraDelegate: { wakeOnFinish: false } })

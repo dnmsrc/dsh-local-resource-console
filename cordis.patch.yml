@@ -67,11 +67,13 @@
         #   startTimeoutSec: 180
         #   readyTimeoutSec: 180
         #   runTimeoutSec: 28800    # 默认 8h；0 = 不超时（按任务耗时配置足够大）
-        #   # 1.10.3：任务结束按结果处理（默认）——
-        #   #   成功：自动 steer 唤醒会话，让 AI 核对结果、把步骤标 done 并继续用户已授权的后续步骤（否则 s2 成功后整条工作流会停住）
-        #   #   失败：静默（不唤醒、不注入），结果/失败原因只写状态/工作流/面板；不自动重试失败步骤，用户下次发消息时 AI 先 lrc_status 查看
+        #   # 1.10.8：任务结束默认成功/失败都 steer 唤醒会话（用户反馈「失败了也没有继续」）——
+        #   #   成功：让 AI 核对结果、把步骤标 done 并继续用户已授权的后续步骤（否则成功后会停住）
+        #   #   失败：附退出码/失败原因/失败类型/建议/日志；AI 先定位根因，属命令/路径/环境等可修复问题且用户已要求跑通流程时，
+        #   #         修复后标 pending 重试一次（同一失败不反复自动重试）；根因不明/已重试过/用户要求等待则汇报并等待
         #   injectOnFinish: false   # true：改为只 agent.inject 上下文通知（不自动开新一轮；会在对话里显示为用户气泡）
-        #   wakeOnFinish: default    # 'success'（默认，仅成功唤醒）| 'always'/true（成功失败都唤醒）| 'never'/false（总是不唤醒）
+        #   wakeOnFinish: default    # 'always'（默认，成功失败都唤醒）| 'success'（仅成功唤醒，失败静默）| 'never'/false（总是不唤醒）
+        # bashPath: ''              # 可选：'bash' 命令解析到的 Git Bash 路径；默认跳过 WSL 启动器（WindowsApps/System32 bash.exe），按 PATH/Git 常见位置查找
         # 暂停/恢复（面板按钮或 lrc_pause_task / lrc_resume_task）：
         #   · 暂停：记录进度与最新检查点 → 结束任务进程树 → 释放租约并空出资源（不重启被停的让位能力）
         #   · 恢复：清理同组占用资源的能力（有 stopCommand 用它，否则按声明端口结束进程树）→ 校验资源 →
