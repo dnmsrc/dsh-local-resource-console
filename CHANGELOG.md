@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.10.10 - 2027-01-01
+
+修复「代码已更新但 dsh 仍按旧版本运行、用户误以为修复没生效」的可观测性问题（1.10.5~1.10.9 每次发布都要口头提醒重启 dsh，面板本身没有任何提示）：
+
+- `lib/dashboard.js`：`collectOverview` 新增 `diskVersion` 参数与 `versionOutdated` 判定；`/api/ping` 与 `/api/overview` 返回 `diskVersion`（每次读取磁盘 `package.json`，反映最新代码）；版本滞后时在提示区**首条**写明「插件代码已更新到 vX，但当前 dsh 进程加载的仍是 vY：插件在 dsh 启动时加载、不会热更新，请重启 dsh 后再验证新版本行为」，面板徽章同步变为 `vY（磁盘 vX，重启 dsh 生效）`。
+- 不改变任何编排/启停行为：纯展示层，重启 dsh 后运行版本与磁盘版本一致，`versionOutdated` 自动为 false、提示消失。
+- 测试新增 3 条断言（ping 返回磁盘版本、版本一致时未过期、版本滞后时提示重启 dsh）；`selftest 178/178`、`selfcheck 25/25`、`e2e-dsh 7/7`。
+
 ## 1.10.9 - 2027-01-01
 
 修复用户反馈「本地模型推理变慢（约 11.7 tok/s）」：查 Strata 引擎日志（`C:\Users\QQ\AppData\Local\Strata\launch\ud-q4_k_xl-256k.engine.log`）与插件 state/面板：
