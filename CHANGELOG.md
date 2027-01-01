@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.10.6 - 2027-01-01
+
+修复用户反馈「再次失败、还是没修复好」：2027-01-01 11:28–11:44 会话连续两次 `ECONNREFUSED`（本轮运行失败 + 后台任务状态更新触发的下一轮又失败）。查会话日志（`session-a5337ec4` turn 203 + 各进程/日志）：s4 拼表成功（27 份，`ab_000800..006000.jpg`）后，AI 想补齐缺的 3 档 B 图（200/400/600 步，`cmp_v11_ab.py regen`），未走调度台、用 `ops_bash` 直接跑补采 → 加载 Krea2 时 `OSError: 页面文件太小，无法完成操作 (os error 1455)`（Strata 本地模型常驻约 46.84 GiB commit + ai-toolkit 加载模型争 commit memory，不是显存 OOM）；随后 AI 自行起后台脚本 `stop_strata.ps1 → regen → start_strata.ps1`，Strata 被停后它自己的本地模型请求立刻 `ECONNREFUSED` ×5，本轮失败；后台任务状态更新注入又触发新一轮模型请求再次失败；后台补采三档（每档约 40+ 分钟）期间 Strata 一直关着。
+
+修复/加固：
+
+- **系统提示规则 7.1 强化（`lib/index.js`）**：明确**无论什么理由**（释放显存/内存、页面文件不足 / os error 1455、排查故障、验证脚本、加速加载等），都不在会话里手工执行 stopCommand/startCommand、`stop_*.ps1 / start_*.ps1` 之类的启停脚本、或任何会停止/重启本会话依赖服务的命令（包括通过 bash / ops_bash 起后台脚本）；需要该服务让位（1455 / 显存内存不足）时改用 `lrc_delegate` 委托插件在安全时机停让位能力、跑完自动重启；已误停则先用该能力声明的 `startCommand` 恢复正常再继续。
+- **被停能力重启后仍未就绪 → 成功通知降级为 `inject`（`lib/engine.js`）**：任务结束恢复阶段 (`restoreCaps`) 若最后一次重启结果 `healthy===false`，不再用 steer 唤醒会话（模型服务没就绪时 steer 必然让会话请求 `ECONNREFUSED`），降级为非唤醒式 `inject` 并写 warning「被停能力 X 重启后未就绪，已将结束通知改为非唤醒式注入」。
+- **测试**：新增 1.10.6 回归（`svc_local` 的 `startCommand` 永远 exit 1 → job succeeded、`wakeMode='inject'`、steered=0 / injected=1、warning 含「非唤醒式注入」）；`selftest 169/169`、`selfcheck 25/25`。
+- **现场处置（已做）**：11:56 终止该后台补采进程树（显存 11.8G→740M）；因 WorkBuddy 工具沙箱下 Strata 自带 Python 写临时目录被拒（PermissionError），改用系统 Python 3.13 加载同一套 Strata 控制组件启动（`strata.py launch` 同参数，40s 就绪，127.0.0.1:1234，模型 loaded，面板 local_llm healthy）；已拼好的 27 份对照表完整保留。面板仍 waiting（s4 任务成功待标 done）：在 dsh 会话发一条消息即可继续；若不再补 3 档，让 AI 直接 `lrc_update_workflow` 把 s4 标 done 收尾。
+
+
 ## 1.10.5 - 2026-12-31
 
 修复用户反馈「点恢复后并没有恢复」：面板仍显示 `进度 1/6000 步（0%），约 254.05 秒/步，预计 13:24 完成`，而日志 `job-mybhjsk4-uqm.run.log` 实际已按 1.10.4 原生续跑成功：

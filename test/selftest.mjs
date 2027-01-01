@@ -1302,6 +1302,41 @@ try {
     `status=${jR2.status} restarts=${JSON.stringify((jR2.restarts ?? []).map((r) => [r.code, r.healthy, r.attempt]))} warns=${JSON.stringify(jR2.warnings)}`)
   rmSync(dirR2, { recursive: true, force: true })
 
+  // ---------- 22a. 1.10.6：被停能力（如承载会话的本地模型）重启后仍未就绪 → 成功通知降级为 inject，不 steer（避免必定的 ECONNREFUSED） ----------
+  const dirSD = mkdtempSync(join(tmpdir(), 'lrc-still-down-'))
+  const stopSD = join(dirSD, 'stop.flag')
+  const proberSD = {
+    exists: () => true, isDir: () => true,
+    tcp: async (p) => (Number(p) === 7777 ? !existsSync(stopSD) : false),
+    http: async () => ({ ok: false, status: 0 }),
+  }
+  const rigSD = makeCtx(); const agentSD = makeAgent('sess-SD'); rigSD.agents.set('sess-SD', agentSD)
+  apply(rigSD.ctx, {
+    dataDir: dirSD, dashboard: { enabled: false },
+    declaredCapabilities: [
+      { id: 'svc_local', kind: 'llm', paths: [dirSD], ports: [7777], freedRamMb: 1000,
+        stopCommand: [process.execPath, '-e', "require('fs').writeFileSync(process.argv[1],'1')", stopSD],
+        startCommand: [process.execPath, '-e', 'process.exit(1)'] },
+      { id: 'job_runner', appPath: dirSD, runCommand: [process.execPath, '-e', 'process.exit(0)'], requiredFreeRamMb: 0 },
+    ],
+    autoProbe: true, probeTimeoutMs: 40, __prober: proberSD,
+    __resourcesProvider: async () => ({ totalRamMb: 65536, freeRamMb: 50000, gpuFreeMb: 12000 }),
+    delegate: { fallbackMs: 30, settleMs: 0, stopWaitSec: 0.1, startTimeoutSec: 5, readyTimeoutSec: 0.2, restoreRetries: 0, stopTimeoutSec: 10, runTimeoutSec: 10 },
+  })
+  await tick(120)
+  const TSD = rigSD.tools
+  const pSD = await TSD.get('lrc_plan_workflow').execute({ goal: '未就绪降级测试', steps: [{ title: '执行', capability: 'job_runner', phase: 'smoke' }], skipSmoke: true }, { agent: { id: 'sess-SD' } })
+  const dSD = await TSD.get('lrc_delegate').execute({ workflowId: pSD.data.workflowId, stepId: 's1' }, { agent: { id: 'sess-SD' } })
+  rigSD.ctx.__lrc.notifyTurnEnd('sess-SD')
+  const doneSD = await waitFor(() => { const j = rigSD.ctx.__lrc.state.jobs[dSD.data.jobId]; return j && (j.status === 'succeeded' || j.status === 'failed') }, 9000, 60)
+  const jSD = rigSD.ctx.__lrc.state.jobs[dSD.data.jobId] ?? {}
+  check('1.10.6 被停能力重启后未就绪：成功通知降级 inject（不 steer，避免 ECONNREFUSED）',
+    Boolean(doneSD) && jSD.status === 'succeeded' && jSD.wakeMode === 'inject' && jSD.wakeOk === true &&
+    agentSD.steered.length === 0 && agentSD.injected.length === 1 &&
+    (jSD.warnings ?? []).some((x) => /未就绪.*非唤醒式注入/.test(x)),
+    `status=${jSD.status} mode=${jSD.wakeMode} ok=${jSD.wakeOk} steered=${agentSD.steered.length} injected=${agentSD.injected.length} warns=${JSON.stringify(jSD.warnings)}`)
+  rmSync(dirSD, { recursive: true, force: true })
+
   // ---------- 22b. 1.10.3：成功结束默认自动唤醒（继续已授权流程）；失败结束默认静默（不唤醒/不注入，防自动重试）；injectOnFinish/wakeOnFinish 可覆盖 ----------
   const mkNotifyRig = (suffix, { extraDelegate = {}, runCode = 'process.exit(0)' } = {}) => {
     const dir = mkdtempSync(join(tmpdir(), `lrc-notify-${suffix}-`))
